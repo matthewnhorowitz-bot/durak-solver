@@ -1,0 +1,269 @@
+<script>
+/* ==========================================================================
+   Durak Solver — event wiring
+   Every observation is appended to a log and the tracker is rebuilt from it.
+   Replaying a few hundred moves costs nothing, and it buys three things for
+   free: undo is a pop, a refresh mid-game loses nothing, and an entry that
+   turns out to be impossible can be rejected without leaving a half-applied
+   state behind.
+   ========================================================================== */
+(() => {
+
+const STORE = 'durak-solver/v1';
+const render = UI.render;
+let adviseToken = 0;
+
+/* ---------- log and rebuild ---------- */
+function rebuild(){
+  const s = app.setup;
+  const st = SOLVER.newInfo({
+    players: s.players, copies: s.copies, trumpCard: s.trumpCard,
+    me: app.me, myHand: s.hand, firstAttacker: s.first,
+  });
+  for(const e of app.log){
+    if(e.t === 'mv') SOLVER.observe(st, e.m);
+    else SOLVER.reveal(st, app.me, e.cards);
+  }
+  return st;
+}
+function commit(entry){
+  app.log.push(entry);
+  try {
+    app.info = rebuild();
+    app.error = null;
+  } catch(err){
+    app.log.pop();
+    app.info = rebuild();
+    app.error = err.message;
+    return render();
+  }
+  save();
+  afterChange();
+}
+function undo(){
+  if(!app.log.length) return;
+  app.log.pop();
+  app.info = rebuild();
+  app.error = null;
+  save();
+  afterChange();
+}
+
+function afterChange(){
+  app.advice = null; app.pick = null; app.progress = 0;
+  adviseToken++;
+  const st = app.info;
+  const owed = st.finished ? 0 : st.hands[app.me][UNKNOWN];
+  app.draw = owed > 0 ? {need: owed, cards: []} : null;
+  render();
+  advise();
+}
+
+/* ---------- advice ---------- */
+function advise(){
+  const st = app.info;
+  if(!st || st.finished || app.draw || st.turn !== app.me) return;
+  const token = ++adviseToken;
+  app.computing = true; app.progress = 0; app.advice = null;
+  render();
+  SOLVER.evaluateAsync(st, {worlds: 400, cancelled: () => token !== adviseToken},
+    (done, want) => {
+      if(token !== adviseToken) return;
+      app.progress = done / want;
+      /* Nudge the bar rather than redrawing the page a dozen times a second —
+         a full re-render under the user's thumb is how taps get lost. */
+      const bar = document.querySelector('.prog i');
+      if(bar) bar.style.width = Math.round(app.progress * 100) + '%';
+      else render();
+    },
+    (res, err) => {
+      if(token !== adviseToken) return;
+      app.computing = false;
+      if(err){ app.error = err.message; app.advice = null; }
+      else app.advice = res;
+      render();
+    });
+}
+
+/* ---------- move building ---------- */
+function passLegal(st, card){
+  if(!st.atk.length || rankOf(card) !== rankOf(st.atk[0])) return false;
+  if(RULES.uncoveredCount(st) !== st.atk.length) return false;
+  if(st.atk.length >= MAX_ATTACK) return false;
+  const nd = RULES.nextActive(st, st.defender);
+  return nd !== st.defender && st.atk.length + 1 <= st.hcount[nd];
+}
+function tapPlayCard(card){
+  const st = app.info;
+  if(st.finished) return;
+  if(st.phase === 'defend'){
+    const target = st.atk[RULES.firstUncovered(st)];
+    const cover = RULES.beats(card, target, st.trump);
+    const pass = passLegal(st, card);
+    if(cover && pass){ app.pick = {card}; return render(); }
+    if(cover) return commit({t: 'mv', m: {t: 'cover', card}});
+    if(pass) return commit({t: 'mv', m: {t: 'pass', card}});
+    app.error = cardName(card) + ' can neither beat the ' + cardName(target) + ' nor pass it on.';
+    return render();
+  }
+  commit({t: 'mv', m: {t: 'add', card}});
+}
+
+/* ---------- setup ---------- */
+function tapSetupCard(grid, card){
+  const s = app.setup;
+  if(grid === 'trump'){ s.trumpCard = card; app.error = null; save(); return render(); }
+  const held = s.hand.filter(c => c === card).length;
+  const idx = s.hand.indexOf(card);
+  if(held >= s.copies - (s.trumpCard === card ? 1 : 0) || (held && s.hand.length >= HAND_SIZE)){
+    s.hand.splice(idx, 1);                     /* tap past the last copy takes it back */
+  } else if(s.hand.length < HAND_SIZE){
+    s.hand.push(card);
+  } else if(idx >= 0){
+    s.hand.splice(idx, 1);
+  } else {
+    app.error = 'That is already ' + HAND_SIZE + ' cards. Tap one to take it back first.';
+    return render();
+  }
+  app.error = null; save(); render();
+}
+function start(){
+  const s = app.setup;
+  if(s.first >= s.players) s.first = 0;
+  app.log = [];
+  try { app.info = rebuild(); }
+  catch(err){ app.error = err.message; return render(); }
+  app.screen = 'play';
+  save();
+  afterChange();
+}
+function restart(){
+  app.screen = 'setup';
+  app.setup.trumpCard = -1;
+  app.setup.hand = [];
+  app.log = [];
+  app.info = null; app.advice = null; app.draw = null; app.pick = null; app.error = null;
+  save();
+  render();
+}
+
+/* ---------- storage ---------- */
+/* A phone that locks mid-bout should not cost you the game. Wrapped because a
+   private window can throw on the very first read. */
+function save(){
+  try {
+    localStorage.setItem(STORE, JSON.stringify({
+      screen: app.screen, setup: app.setup, log: app.log,
+    }));
+  } catch(e){ /* nothing to do; the app just stops remembering */ }
+}
+function load(){
+  let raw = null;
+  try { raw = localStorage.getItem(STORE); } catch(e){ return false; }
+  if(!raw) return false;
+  try {
+    const d = JSON.parse(raw);
+    if(!d || !d.setup) return false;
+    Object.assign(app.setup, d.setup);
+    app.log = d.log || [];
+    if(d.screen === 'play' && app.setup.trumpCard >= 0 && app.setup.hand.length === HAND_SIZE){
+      app.info = rebuild();
+      app.screen = 'play';
+    }
+    return true;
+  } catch(e){ return false; }
+}
+
+/* ---------- delegation ---------- */
+document.addEventListener('click', ev => {
+  const t = ev.target.closest('button');
+  if(!t) return;
+
+  const seg = t.closest('[data-seg]');
+  if(seg){
+    const v = +t.dataset.v;
+    if(seg.dataset.seg === 'players'){
+      app.setup.players = v;
+      if(app.setup.first >= v) app.setup.first = 0;
+      app.setup.names.length = Math.max(app.setup.names.length, v);
+    } else app.setup.copies = v;
+    save(); return render();
+  }
+  if(t.dataset.first !== undefined){ app.setup.first = +t.dataset.first; save(); return render(); }
+
+  const act = t.dataset.act;
+  if(act === 'start') return start();
+  if(act === 'restart') return restart();
+  if(act === 'undo') return undo();
+  if(act === 'clearTrump'){ app.setup.trumpCard = -1; save(); return render(); }
+  if(act === 'clearPick'){ app.pick = null; return render(); }
+  if(act === 'clearDraw'){ app.draw.cards = []; return render(); }
+  if(act === 'confirmDraw'){
+    const cards = app.draw.cards.slice();
+    app.draw = null;
+    return commit({t: 'rev', cards});
+  }
+
+  const mv = t.dataset.mv;
+  if(mv === 'take') return commit({t: 'mv', m: {t: 'take'}});
+  if(mv === 'decline') return commit({t: 'mv', m: {t: 'decline'}});
+  if(mv === 'cover' || mv === 'pass'){
+    app.pick = null;
+    return commit({t: 'mv', m: {t: mv, card: +t.dataset.card}});
+  }
+
+  if(t.dataset.card !== undefined){
+    const card = +t.dataset.card;
+    const grid = t.closest('[data-grid]');
+    const which = grid ? grid.dataset.grid : 'play';
+    if(app.screen === 'setup') return tapSetupCard(which, card);
+    if(which === 'draw'){
+      if(app.draw.cards.length < app.draw.need) app.draw.cards.push(card);
+      return render();
+    }
+    return tapPlayCard(card);
+  }
+});
+
+document.addEventListener('input', ev => {
+  const i = ev.target.closest('input[data-name]');
+  if(!i) return;
+  app.setup.names[+i.dataset.name] = i.value;
+  save();
+});
+
+/* ---------- boot ---------- */
+for(let i = 0; i < MAX_PLAYERS; i++) app.setup.names[i] = app.setup.names[i] || '';
+load();
+render();
+if(app.screen === 'play') afterChange();
+
+/* ---------- self-check ----------
+ * Runs at boot against the shipped script, so a build that concatenated the
+ * wrong thing says so in the console instead of misbehaving at the table.
+ */
+(function selfCheck(){
+  const fails = [];
+  const t = (name, cond) => { if(!cond) fails.push(name); };
+  try {
+    t('52 distinct cards', new Set(Array.from({length: NCARDS}, (_, c) => cardName(c))).size === NCARDS);
+    t('trump beats plain', RULES.beats(cardOf(0, 3), cardOf(12, 0), 3));
+    t('rank beats within suit', RULES.beats(cardOf(5, 1), cardOf(4, 1), 3) && !RULES.beats(cardOf(4, 1), cardOf(5, 1), 3));
+    t('five-card cap', MAX_ATTACK === 5);
+    t('seven-card hands', HAND_SIZE === 7);
+    for(let p = MIN_PLAYERS; p <= MAX_PLAYERS; p++) for(let c = 1; c <= 2; c++){
+      t(p + 'p x' + c + ' fits', tableauInfo(p, c).ok);
+    }
+    const g = RULES.newGame({players: 4, copies: 1, seed: 1});
+    t('deal conserves the pack', RULES.conserved(g));
+    const info = SOLVER.newInfo({players: 4, copies: 1, trumpCard: g.trumpCard, me: 0,
+      myHand: [0, 5, 9, 14, 20, 33, 41], firstAttacker: 0});
+    t('a fresh tracker balances', SOLVER.balanced(info));
+    t('advice comes back', SOLVER.evaluate(info, {worlds: 8}).moves.length === HAND_SIZE);
+  } catch(e){ fails.push('threw: ' + e.message); }
+  window.__durakCheck = {ok: !fails.length, fails};
+  console.log(fails.length ? '❌ Durak self-check: ' + fails.join(', ') : '✅ Durak self-check passed');
+})();
+
+})();
+</script>

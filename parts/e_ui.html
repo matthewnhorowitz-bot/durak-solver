@@ -1,0 +1,356 @@
+<script>
+/* ==========================================================================
+   Durak Solver — rendering
+   The whole page is rebuilt from state on every change and every click is
+   handled by delegation off #app. At this size that is far less code than
+   keeping nodes in sync by hand, and it makes "undo" a one-liner: swap the
+   tracker state and redraw.
+   ========================================================================== */
+const app = {
+  screen: 'setup',
+  setup: {players: 4, copies: 1, trumpCard: -1, hand: [], first: 0, names: []},
+  info: null,
+  log: [],               /* every observation, in order — the source of truth */
+  advice: null, computing: false, progress: 0, cancel: false,
+  pick: null,            /* a card tapped that could be two different moves */
+  draw: null,            /* cards I drew that still need naming */
+  error: null,
+  me: 0,
+};
+
+const UI = (() => {
+
+const RED = {1: 1, 2: 1};
+function esc(s){ return String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
+function seatName(i){
+  const n = app.setup.names[i];
+  return i === app.me ? 'You' : (n && n.trim() ? n.trim() : 'P' + (i + 1));
+}
+
+/* ---------- pieces ---------- */
+function cardHTML(card, opts){
+  opts = opts || {};
+  const cls = ['card'];
+  if(RED[suitOf(card)]) cls.push('red');
+  if(opts.small) cls.push('sm');
+  if(opts.trump) cls.push('tr');
+  if(opts.dim) cls.push('dim');
+  if(opts.cls) cls.push(opts.cls);
+  const body = '<span class="r">' + RANK_NAMES[rankOf(card)] + '</span>' +
+               '<span class="s">' + SUIT_NAMES[suitOf(card)] + '</span>' +
+               (opts.badge ? '<span class="dup">' + opts.badge + '</span>' : '');
+  if(opts.tag === 'button'){
+    return '<button class="' + cls.join(' ') + '" data-card="' + card + '"' +
+           (opts.disabled ? ' disabled' : '') + (opts.title ? ' title="' + esc(opts.title) + '"' : '') +
+           '>' + body + '</button>';
+  }
+  return '<span class="' + cls.join(' ') + '">' + body + '</span>';
+}
+
+/* The picker. `state(card)` returns {on, picked, disabled, badge} per card, so
+   the same grid serves hand entry, trump choice and every play in the game. */
+function gridHTML(state, name){
+  let h = '<div class="grid" data-grid="' + (name || 'main') + '">';
+  for(let s = 0; s < NSUITS; s++){
+    h += '<div class="lab' + (RED[s] ? ' red' : '') + '">' + SUIT_NAMES[s] + '</div>';
+    for(let r = 0; r < NRANKS; r++){
+      const c = cardOf(r, s), st = state(c) || {};
+      h += cardHTML(c, {
+        tag: 'button', disabled: st.disabled, badge: st.badge,
+        cls: (st.on ? 'on ' : '') + (st.picked ? 'pick' : ''), title: st.title,
+      });
+    }
+  }
+  return h + '</div>';
+}
+
+/* ---------- setup ---------- */
+function renderSetup(){
+  const s = app.setup, info = tableauInfo(s.players, s.copies);
+  const inHand = new Uint8Array(NCARDS);
+  for(const c of s.hand) inHand[c]++;
+
+  let h = '<div class="hdr"><h1>Durak Solver</h1><span class="sp"></span>' +
+          '<span class="chip">' + info.drawPile + ' in the pile</span></div>';
+
+  h += '<div class="panel"><h2>The table</h2><div class="row">' +
+       '<div class="seg" data-seg="players">' +
+       [3,4,5,6].map(n => '<button data-v="' + n + '"' + (n === s.players ? ' class="on"' : '') + '>' + n + ' players</button>').join('') +
+       '</div><div class="seg" data-seg="copies">' +
+       [[1,'One deck'],[2,'Two decks']].map(o => '<button data-v="' + o[0] + '"' + (o[0] === s.copies ? ' class="on"' : '') + '>' + o[1] + '</button>').join('') +
+       '</div></div>' +
+       '<div class="note">' + info.dealt + ' cards dealt out of ' + info.total + ', leaving ' +
+       info.drawPile + ' in the draw pile' +
+       (info.drawPile <= 12 ? ' — a short game, so the endgame starts almost at once.' : '.') + '</div></div>';
+
+  h += '<div class="panel"><h2>Seats, going round from you</h2><div class="row">';
+  for(let i = 1; i < s.players; i++){
+    h += '<input class="btn sm" style="width:96px" data-name="' + i + '" value="' +
+         esc(s.names[i] || '') + '" placeholder="P' + (i + 1) + '">';
+  }
+  h += '</div><div class="note">You are always the first seat; the rest are in the order play passes.</div></div>';
+
+  h += '<div class="panel"><h2>The trump card under the pile</h2>' +
+       (s.trumpCard >= 0
+         ? '<div class="row">' + cardHTML(s.trumpCard, {trump: true}) +
+           '<span class="muted small">' + SUIT_WORDS[suitOf(s.trumpCard)] + ' are trumps</span>' +
+           '<button class="btn sm" data-act="clearTrump">Change</button></div>'
+         : gridHTML(c => ({disabled: inHand[c] >= s.copies}), 'trump')) + '</div>';
+
+  h += '<div class="panel"><h2>Your hand — ' + s.hand.length + ' of ' + HAND_SIZE + '</h2>' +
+       gridHTML(c => {
+         const used = inHand[c] + (s.trumpCard === c ? 1 : 0);
+         return {
+           on: inHand[c] > 0,
+           badge: inHand[c] > 1 ? '2' : null,
+           disabled: used >= s.copies && inHand[c] === 0,
+           trump: s.trumpCard >= 0 && suitOf(c) === suitOf(s.trumpCard),
+         };
+       }, 'hand') +
+       '<div class="note">Tap a card to add it' +
+       (s.copies === 2 ? ', twice if you hold both copies' : '') + '. Tap again to take it back.</div></div>';
+
+  h += '<div class="panel"><h2>Who attacks first</h2><div class="row">';
+  for(let i = 0; i < s.players; i++){
+    h += '<button class="btn sm' + (i === s.first ? ' on' : '') + '" data-first="' + i + '">' + esc(seatName(i)) + '</button>';
+  }
+  h += '</div></div>';
+
+  const ready = s.trumpCard >= 0 && s.hand.length === HAND_SIZE;
+  h += '<div class="row"><button class="btn pri" data-act="start"' + (ready ? '' : ' disabled') + '>Start the game</button>';
+  if(!ready) h += '<span class="muted small">Set the trump card and all ' + HAND_SIZE + ' of your cards.</span>';
+  h += '</div>';
+  if(app.error) h += '<div class="panel err">' + esc(app.error) + '</div>';
+  return h;
+}
+
+/* ---------- play ---------- */
+function pileSize(st){
+  let n = st.atk.length;
+  for(const c of st.cov) if(c >= 0) n++;
+  return n;
+}
+/* Which cards this seat could conceivably lay right now: for you, exactly your
+   legal moves; for anyone else, any card the public record has not already
+   spoken for. */
+function playable(st, seat){
+  const ok = new Uint8Array(NCARDS);
+  if(seat === app.me){
+    for(const m of RULES.legalMoves(st)) if(m.card !== undefined) ok[m.card] = 1;
+    return ok;
+  }
+  const pool = SOLVER.unseenPool(st);
+  const h = st.hands[seat];
+  const avail = c => h[c] > 0 || (h[UNKNOWN] > 0 && pool[c] > 0);
+
+  if(st.phase === 'defend'){
+    const target = st.atk[RULES.firstUncovered(st)];
+    for(let c = 0; c < NCARDS; c++){
+      if(!avail(c)) continue;
+      if(RULES.beats(c, target, st.trump) || rankOf(c) === rankOf(target)) ok[c] = 1;
+    }
+    return ok;
+  }
+  if(st.phase === 'open'){
+    for(let c = 0; c < NCARDS; c++) if(avail(c)) ok[c] = 1;
+    return ok;
+  }
+  const mask = RULES.tableRankMask(st);
+  if(RULES.canAddMore(st)) for(let c = 0; c < NCARDS; c++) if(avail(c) && (mask & (1 << rankOf(c)))) ok[c] = 1;
+  return ok;
+}
+
+function seatsHTML(st){
+  let h = '<div class="seats">';
+  for(let p = 0; p < st.players; p++){
+    const cls = ['seat'];
+    if(p === app.me) cls.push('me');
+    if(st.out[p]) cls.push('out');
+    else if(p === st.defender && st.phase !== 'open') cls.push('def');
+    else if(p === st.turn) cls.push('turn');
+    let role = '';
+    if(st.out[p]) role = 'out';
+    else if(p === st.defender && st.phase !== 'open') role = 'defending';
+    else if(p === st.boutAttacker) role = 'attacking';
+    const known = [];
+    for(let c = 0; c < NCARDS; c++) for(let k = 0; k < st.hands[p][c]; k++) known.push(c);
+    known.sort((a, b) => (suitOf(a) - suitOf(b)) || (rankOf(a) - rankOf(b)));
+    h += '<div class="' + cls.join(' ') + '"><div class="nm">' + esc(seatName(p)) +
+         (role ? ' <span class="role">' + role + '</span>' : '') +
+         '<span class="ct">' + st.hcount[p] + '</span></div>';
+    if(known.length){
+      h += '<div class="known">' + known.map(c =>
+        cardHTML(c, {small: true, trump: suitOf(c) === st.trump})).join('') + '</div>';
+    } else if(!st.out[p] && p !== app.me){
+      h += '<div class="note" style="margin-top:4px">nothing known</div>';
+    }
+    h += '</div>';
+  }
+  return h + '</div>';
+}
+
+function boardHTML(st){
+  if(!st.atk.length) return '<div class="board"><span class="empty">The table is empty.</span></div>';
+  let h = '<div class="board">';
+  for(let i = 0; i < st.atk.length; i++){
+    h += '<div class="pair">' + cardHTML(st.atk[i], {trump: suitOf(st.atk[i]) === st.trump}) +
+         (st.cov[i] >= 0
+           ? cardHTML(st.cov[i], {trump: suitOf(st.cov[i]) === st.trump})
+           : '<span class="slot">open</span>') + '</div>';
+  }
+  return h + '</div>';
+}
+
+function promptHTML(st){
+  const who = '<b>' + esc(seatName(st.turn)) + '</b>', mine = st.turn === app.me;
+  if(st.phase === 'open'){
+    return mine ? 'You lead the bout — tap the card you play.'
+                : who + ' leads the bout — tap the card they played.';
+  }
+  if(st.phase === 'defend'){
+    const t = cardName(st.atk[RULES.firstUncovered(st)]);
+    return mine ? 'You must answer the ' + t + ' — tap the card you play, or take the table.'
+                : who + ' must answer the ' + t + ' — tap the card they played, or say they took it.';
+  }
+  if(st.phase === 'pileOn'){
+    const d = esc(seatName(st.defender));
+    return (st.defender === app.me ? 'You are' : d + ' is') + ' taking. ' +
+      (mine ? 'You may still throw in — tap the card, or add nothing.'
+            : who + ' may still throw in — tap the card they added, or say they added nothing.');
+  }
+  return 'Everything is covered. ' +
+    (mine ? 'You may throw in — tap the card, or throw in nothing.'
+          : who + ' may throw in — tap the card they added, or say they passed.');
+}
+
+function actionsHTML(st){
+  const mine = st.turn === app.me;
+  let h = '<div class="row" style="margin-top:8px">';
+  if(st.phase === 'defend'){
+    h += '<button class="btn dan" data-mv="take">' + (mine ? 'I take the table' : seatName(st.turn) + ' took the table') +
+         ' (' + pileSize(st) + ')</button>';
+  } else if(st.phase === 'throw' || st.phase === 'pileOn'){
+    h += '<button class="btn" data-mv="decline">' + (mine ? 'I throw in nothing' : seatName(st.turn) + ' threw in nothing') + '</button>';
+  }
+  h += '<span class="sp" style="flex:1"></span>';
+  h += '<button class="btn sm" data-act="undo"' + (app.log.length ? '' : ' disabled') + '>Undo</button>';
+  h += '<button class="btn sm" data-act="restart">New game</button>';
+  return h + '</div>';
+}
+
+/* ---------- advice ---------- */
+function why(m, best, st){
+  const bits = [];
+  const c = m.mv.card;
+  if(m.mv.t === 'take') bits.push('picks up ' + pileSize(st) + ' card' + (pileSize(st) === 1 ? '' : 's'));
+  if(c !== undefined && suitOf(c) === st.trump) bits.push('spends a trump');
+  if(m.mv.t === 'pass') bits.push('hands the bout to ' + seatName(RULES.nextActive(st, st.defender)));
+  if(m.mv.t === 'decline' && st.phase === 'throw') bits.push('lets the bout close');
+  if(m !== best){
+    const gap = (best.score - m.score) * 100;
+    bits.push(gap < 0.5 ? 'as good as the best line' : gap.toFixed(1) + ' behind');
+  }
+  return bits.join(' · ');
+}
+function adviceHTML(st){
+  if(app.draw) return '';
+  if(st.turn !== app.me) return '';
+  let h = '<div class="panel"><h2>Your move</h2>';
+  if(!app.advice){
+    h += '<div class="muted small">Working it out…</div>' +
+         '<div class="prog"><i style="width:' + Math.round(app.progress * 100) + '%"></i></div>';
+    return h + '</div>';
+  }
+  const r = app.advice, best = r.moves[0];
+  h += '<div class="adv">';
+  for(const m of r.moves){
+    const pct = Math.round(m.notDurak * 100);
+    h += '<div class="mv' + (m === best ? ' top' : '') + '">' +
+         '<div class="lbl">' + esc(SOLVER.moveLabel(m.mv, st)) + '</div>' +
+         '<div class="pct">' + pct + '%</div>' +
+         '<div class="bar"><i style="width:' + Math.max(2, pct) + '%"></i></div>' +
+         '<div class="why">' + esc(why(m, best, st)) + '</div></div>';
+  }
+  h += '</div><div class="note">' +
+       (r.mode !== 'exact'
+         ? 'Chance of not finishing last, over ' + r.worlds + ' sampled deals of the cards you cannot see.'
+         : r.certain
+           ? 'Solved exactly. The deck is dry and every card is accounted for, so this was searched to the end — these odds are certain, not estimated.'
+           : 'Searched to the end in each of ' + r.worlds + ' possible deals of the ' + r.unseen +
+             ' cards still unseen — every line played out, against opponents assumed to play their own best.') +
+       '</div>';
+  if(app.computing) h += '<div class="prog"><i style="width:' + Math.round(app.progress * 100) + '%"></i></div>';
+  return h + '</div>';
+}
+
+function drawHTML(st){
+  const need = app.draw.need, got = app.draw.cards;
+  const held = new Uint8Array(NCARDS);
+  for(const c of got) held[c]++;
+  const pool = SOLVER.unseenPool(st);
+  let h = '<div class="panel"><h2>Name the ' + need + ' card' + (need === 1 ? '' : 's') + ' you drew</h2>' +
+          gridHTML(c => ({on: held[c] > 0, badge: held[c] > 1 ? '2' : null,
+                          disabled: got.length >= need || pool[c] - held[c] <= 0,
+                          trump: suitOf(c) === st.trump}), 'draw') +
+          '<div class="row">' + got.map(c => cardHTML(c, {trump: suitOf(c) === st.trump})).join('') +
+          (got.length ? '<button class="btn sm" data-act="clearDraw">Clear</button>' : '') +
+          '<span style="flex:1"></span>' +
+          '<button class="btn pri" data-act="confirmDraw"' + (got.length === need ? '' : ' disabled') +
+          '>That is what I drew</button></div></div>';
+  return h;
+}
+
+function renderPlay(){
+  const st = app.info;
+  let h = '<div class="hdr"><h1>Durak</h1>' +
+          '<span class="chip trump">' + SUIT_NAMES[st.trump] + ' <b>trumps</b></span>' +
+          '<span class="chip">pile <b>' + st.deck.length + '</b></span>' +
+          '<span class="chip">unseen <b>' + SOLVER.poolSize(st) + '</b></span>' +
+          '<span class="sp"></span>' +
+          '<span class="chip">bout <b>' + st.bouts + '</b></span></div>';
+
+  h += seatsHTML(st);
+
+  if(st.finished){
+    h += '<div class="banner ' + (st.draw ? '' : (st.durak === app.me ? 'lose' : 'win')) + '" style="margin:10px 0">' +
+         (st.draw ? 'A draw — nobody is left holding cards.'
+                  : (st.durak === app.me ? 'You are the durak.' : esc(seatName(st.durak)) + ' is the durak.')) +
+         '</div><div class="row"><button class="btn pri" data-act="restart">New game</button>' +
+         '<button class="btn sm" data-act="undo">Undo</button></div>';
+    return h;
+  }
+
+  h += '<div style="margin:10px 0">' + boardHTML(st) + '</div>';
+  if(app.error) h += '<div class="panel err">' + esc(app.error) + '</div>';
+
+  if(app.draw) return h + drawHTML(st);
+
+  h += '<div class="panel"><div class="small">' + promptHTML(st) + '</div>';
+  if(app.pick){
+    h += '<div class="row" style="margin-top:8px">' + cardHTML(app.pick.card, {trump: suitOf(app.pick.card) === st.trump}) +
+         '<span class="muted small">covers, or passes the bout on?</span>' +
+         '<button class="btn" data-mv="cover" data-card="' + app.pick.card + '">Cover</button>' +
+         '<button class="btn" data-mv="pass" data-card="' + app.pick.card + '">Pass it on</button>' +
+         '<button class="btn sm" data-act="clearPick">Cancel</button></div>';
+  } else {
+    const ok = playable(st, st.turn);
+    const pool = SOLVER.unseenPool(st), mine = st.hands[app.me];
+    h += gridHTML(c => ({
+      disabled: !ok[c],
+      trump: suitOf(c) === st.trump,
+      badge: st.turn === app.me && mine[c] > 1 ? '2' : null,
+      title: !ok[c] && pool[c] <= 0 && st.turn !== app.me ? 'every copy is already accounted for' : '',
+    }), 'play');
+  }
+  h += actionsHTML(st) + '</div>';
+  h += adviceHTML(st);
+  return h;
+}
+
+function render(){
+  document.getElementById('app').innerHTML = app.screen === 'setup' ? renderSetup() : renderPlay();
+}
+
+return {render, seatName, playable, pileSize, cardHTML, gridHTML};
+})();
+</script>

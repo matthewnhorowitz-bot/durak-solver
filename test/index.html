@@ -1,0 +1,962 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Durak Solver — engine tests</title>
+<style>body{font:13px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;margin:0;padding:20px;background:#12100c;color:#e8e0d2}.ok{color:#63c98b}.fail{color:#f0776a;font-weight:700}.note{color:#9b8f7a}h1{font-size:15px;margin:0 0 14px}pre{margin:0;white-space:pre-wrap}</style>
+</head>
+<body>
+<h1>Durak Solver — engine tests</h1>
+<pre id="out"></pre>
+<script>
+/* ==========================================================================
+   Durak Solver — card data and shared primitives
+   A card is a small integer, 0..51, packed as rank*4 + suit. Everything
+   downstream (hands, table, discard) is a Uint8Array(52) of counts, which is
+   what lets a double deck hold two of the same card without a special case
+   anywhere, and what keeps the rollout loop allocation-free.
+   ========================================================================== */
+
+/* Rank 0 is the deuce and rank 12 the ace, so a plain integer compare is a
+   rank compare — no lookup table in the hot path. */
+const RANK_NAMES = ['2','3','4','5','6','7','8','9','10','J','Q','K','A'];
+const SUIT_NAMES = ['♣','♦','♥','♠'];      /* clubs diamonds hearts spades */
+const SUIT_WORDS = ['clubs','diamonds','hearts','spades'];
+const SUIT_LETTERS = ['c','d','h','s'];
+
+const NRANKS = 13;
+const NSUITS = 4;
+const NCARDS = 52;
+
+/* Hands carry one slot past the deck: index 52 counts cards a player is known
+   to hold without our knowing *which* cards. That is the whole of the hidden
+   information in Durak — every card that leaves a hand does so face up — so
+   this one extra slot lets the advisor's partial view and the solver's fully
+   dealt worlds be the very same kind of object, driven by the same engine.
+   Move generation never looks past NCARDS, so an unknown is never playable. */
+const UNKNOWN = 52;
+const NCARDS_EXT = 53;
+
+const HAND_SIZE = 7;      /* dealt to each player, and the refill target */
+const MAX_ATTACK = 5;     /* attack cards per bout, counted across passes */
+const MIN_PLAYERS = 3;
+const MAX_PLAYERS = 6;
+
+function cardOf(rank, suit){ return rank * 4 + suit; }
+function rankOf(card){ return card >> 2; }
+function suitOf(card){ return card & 3; }
+function cardName(card){ return RANK_NAMES[card >> 2] + SUIT_NAMES[card & 3]; }
+function cardCode(card){ return RANK_NAMES[card >> 2] + SUIT_LETTERS[card & 3]; }
+
+/* Reads "10h", "AS", "qd", "10 of hearts". Returns -1 on anything else. */
+function parseCard(text){
+  const t = String(text).toLowerCase().replace(/[^a-z0-9]/g, '');
+  if(!t) return -1;
+  let rank = -1, rest = '';
+  if(t.slice(0, 2) === '10'){ rank = 8; rest = t.slice(2); }
+  else {
+    const r = RANK_NAMES.findIndex(n => n.toLowerCase() === t[0]);
+    if(r < 0) return -1;
+    rank = r; rest = t.slice(1);
+  }
+  if(!rest) return -1;
+  let suit = SUIT_LETTERS.indexOf(rest[0]);
+  if(suit < 0) suit = SUIT_WORDS.findIndex(w => w[0] === rest[0]);
+  if(suit < 0) return -1;
+  return cardOf(rank, suit);
+}
+
+/* A full deck as a count vector: 1 per card for a single deck, 2 for a double.
+   Copies is the only thing that ever varies, so it is the only parameter. */
+function fullDeckCounts(copies){
+  const v = new Uint8Array(NCARDS);
+  v.fill(copies);
+  return v;
+}
+function deckSize(copies){ return NCARDS * copies; }
+
+/* Every configuration the app supports, with the draw pile left over after the
+   deal. A single deck at 6 players leaves only 10 cards, which is legal but
+   means the endgame starts almost immediately — the UI says so at setup. */
+function tableauInfo(players, copies){
+  const dealt = players * HAND_SIZE;
+  const total = deckSize(copies);
+  return {players, copies, dealt, total, drawPile: total - dealt, ok: dealt < total};
+}
+
+/* mulberry32 — same seeded generator the clue solver uses, so a failing test
+   case is reproducible from its seed alone. */
+function mulberry32(a){
+  return function(){
+    a |= 0; a = a + 0x6D2B79F5 | 0;
+    let t = Math.imul(a ^ a >>> 15, 1 | a);
+    t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+    return ((t ^ t >>> 14) >>> 0) / 4294967296;
+  };
+}
+function shuffle(arr, rnd){
+  for(let i = arr.length - 1; i > 0; i--){
+    const j = Math.floor(rnd() * (i + 1));
+    const t = arr[i]; arr[i] = arr[j]; arr[j] = t;
+  }
+  return arr;
+}
+</script>
+<script>
+/* ==========================================================================
+   Durak Solver — rules engine
+   Pure: no DOM, no globals beyond what b_data.html defines. Everything here is
+   move-level, one decision by one player at a time, because that is the shape
+   both the solver's search and the advisor's play log need.
+
+   Bout phases
+     open     the bout's attacker must lay exactly one card
+     defend   the defender covers, passes, or takes
+     throw    every attack is covered; anyone but the defender may pile on
+     pileOn   the defender has said "take"; attackers get one last window
+   ========================================================================== */
+const RULES = (() => {
+
+/* ---------- the one rule everything else hangs off ---------- */
+function beats(a, b, trump){
+  const sa = a & 3, sb = b & 3;
+  if(sa === sb) return (a >> 2) > (b >> 2);
+  return sa === trump;
+}
+
+/* ---------- state ---------- */
+/* Hands are count vectors so a double deck needs no special case; hcount is
+   the running size, kept in step so the hot path never has to sum 52 slots. */
+function emptyState(players, copies, trump, trumpCard){
+  const hands = [];
+  for(let p = 0; p < players; p++) hands.push(new Uint8Array(NCARDS_EXT));
+  return {
+    players, copies, trump, trumpCard,
+    hands,
+    hcount: new Int32Array(players),
+    deck: [],                    /* deck[0] is the bottom = the trump card */
+    discard: new Uint8Array(NCARDS),
+    out: new Uint8Array(players),
+    atk: [], cov: [],            /* parallel; cov[i] === -1 means uncovered */
+    boutAttacker: 0, defender: 1, turn: 0,
+    phase: 'open',
+    declined: 0,                 /* bitmask, reset whenever a card is added */
+    bouts: 0,
+    stale: 0,                    /* consecutive bouts that discarded nothing */
+    drawEpoch: new Int32Array(players),  /* bumped per card drawn; ages evidence */
+    finishOrder: [],             /* seats in the order they shed their last card */
+    finished: false, durak: -1, draw: false,
+  };
+}
+
+function cloneState(st){
+  const c = Object.assign({}, st);
+  c.hands = st.hands.map(h => h.slice());
+  c.hcount = st.hcount.slice();
+  c.drawEpoch = st.drawEpoch.slice();
+  c.discard = st.discard.slice();
+  c.out = st.out.slice();
+  c.deck = st.deck.slice();
+  c.finishOrder = st.finishOrder.slice();
+  if(st.evidence) c.evidence = st.evidence.slice();
+  c.atk = st.atk.slice();
+  c.cov = st.cov.slice();
+  return c;
+}
+
+function give(st, p, card){ st.hands[p][card]++; st.hcount[p]++; }
+/* Spending a card we did not know the player held draws down their unknown
+   pool instead. In a fully dealt world that pool is empty and this is exactly
+   the plain decrement; in the advisor's view it is how watching a stranger play
+   turns into knowledge. */
+function take(st, p, card){
+  if(st.hands[p][card] > 0){ st.hands[p][card]--; st.hcount[p]--; return; }
+  if(card !== UNKNOWN && st.hands[p][UNKNOWN] > 0){ st.hands[p][UNKNOWN]--; st.hcount[p]--; return; }
+  throw new Error('seat ' + p + ' cannot play ' + cardName(card));
+}
+function unknownTotal(st){
+  let n = 0;
+  for(let p = 0; p < st.players; p++) n += st.hands[p][UNKNOWN];
+  for(const c of st.deck) if(c === UNKNOWN) n++;
+  return n;
+}
+
+/* ---------- seating ---------- */
+function activeCount(st){
+  let n = 0;
+  for(let p = 0; p < st.players; p++) if(!st.out[p]) n++;
+  return n;
+}
+function nextActive(st, from){
+  for(let i = 1; i <= st.players; i++){
+    const p = (from + i) % st.players;
+    if(!st.out[p]) return p;
+  }
+  return from;
+}
+
+/* ---------- dealing ---------- */
+/* firstAttacker: a seat index, or 'lowestTrump' for the traditional opening. */
+function newGame(opts){
+  const players = opts.players, copies = opts.copies || 1;
+  const rnd = mulberry32(opts.seed === undefined ? 12345 : opts.seed);
+
+  const cards = [];
+  for(let c = 0; c < NCARDS; c++) for(let k = 0; k < copies; k++) cards.push(c);
+  shuffle(cards, rnd);
+
+  const trumpCard = cards[0];
+  const st = emptyState(players, copies, suitOf(trumpCard), trumpCard);
+  st.deck = cards;                                  /* index 0 stays the bottom */
+
+  for(let i = 0; i < players * HAND_SIZE; i++){
+    const card = st.deck.pop();
+    give(st, i % players, card);
+  }
+
+  let first = opts.firstAttacker;
+  if(first === undefined || first === 'lowestTrump'){
+    first = 0; let best = 99;
+    for(let p = 0; p < players; p++){
+      for(let r = 0; r < NRANKS; r++){
+        if(st.hands[p][cardOf(r, st.trump)] > 0){ if(r < best){ best = r; first = p; } break; }
+      }
+    }
+  }
+  startBout(st, first);
+  return st;
+}
+
+function startBout(st, attacker){
+  st.boutAttacker = attacker;
+  st.defender = nextActive(st, attacker);
+  st.turn = attacker;
+  st.phase = 'open';
+  st.declined = 0;
+  st.bouts++;
+}
+
+/* ---------- table queries ---------- */
+function uncoveredCount(st){
+  let n = 0;
+  for(let i = 0; i < st.cov.length; i++) if(st.cov[i] < 0) n++;
+  return n;
+}
+function firstUncovered(st){
+  for(let i = 0; i < st.cov.length; i++) if(st.cov[i] < 0) return i;
+  return -1;
+}
+/* Ranks already on the table — attacks and covers both, which is what a
+   throw-in has to match. Returned as a 13-bit mask. */
+function tableRankMask(st){
+  let m = 0;
+  for(let i = 0; i < st.atk.length; i++){
+    m |= 1 << (st.atk[i] >> 2);
+    if(st.cov[i] >= 0) m |= 1 << (st.cov[i] >> 2);
+  }
+  return m;
+}
+/* Room for one more attack card: the 5-per-bout cap, and never more uncovered
+   cards than the defender is holding. */
+function canAddMore(st){
+  if(st.atk.length >= MAX_ATTACK) return false;
+  return uncoveredCount(st) + 1 <= st.hcount[st.defender];
+}
+/* Could this player throw in? A fully dealt world answers for certain. The
+   advisor's view cannot: a seat holding unknown cards might always have a
+   match, so the window is offered and the player's answer is recorded. Skipping
+   is an optimisation, and it is only ever taken on proof. */
+function hasThrowIn(st, p){
+  if(!canAddMore(st)) return false;
+  if(st.hands[p][UNKNOWN] > 0) return true;
+  const mask = tableRankMask(st), h = st.hands[p];
+  for(let r = 0; r < NRANKS; r++){
+    if(!(mask & (1 << r))) continue;
+    for(let s = 0; s < NSUITS; s++) if(h[r * 4 + s] > 0) return true;
+  }
+  return false;
+}
+
+/* ---------- move generation ----------
+ * A cover always targets the first uncovered attack. That loses nothing: which
+ * card covers which attack never changes anything downstream (the table ends up
+ * the same multiset either way), so fixing the target canonicalises the search
+ * without pruning a single genuinely distinct line.
+ */
+function legalMoves(st){
+  const mv = [];
+  if(st.finished) return mv;
+  const p = st.turn, h = st.hands[p];
+
+  if(st.phase === 'open'){
+    for(let c = 0; c < NCARDS; c++) if(h[c] > 0) mv.push({t: 'add', card: c});
+    return mv;
+  }
+
+  if(st.phase === 'defend'){
+    const u = firstUncovered(st);
+    const target = st.atk[u];
+    for(let c = 0; c < NCARDS; c++) if(h[c] > 0 && beats(c, target, st.trump)) mv.push({t: 'cover', card: c});
+    /* Perevod: only before any covering has started, and never past the cap or
+       past what the next defender could physically hold. */
+    if(uncoveredCount(st) === st.atk.length && st.atk.length < MAX_ATTACK){
+      const nd = nextActive(st, st.defender);
+      if(nd !== st.defender && st.atk.length + 1 <= st.hcount[nd]){
+        const r = target >> 2;
+        for(let s = 0; s < NSUITS; s++){ const c = r * 4 + s; if(h[c] > 0) mv.push({t: 'pass', card: c}); }
+      }
+    }
+    mv.push({t: 'take'});
+    return mv;
+  }
+
+  /* throw / pileOn */
+  if(canAddMore(st)){
+    const mask = tableRankMask(st);
+    for(let c = 0; c < NCARDS; c++) if(h[c] > 0 && (mask & (1 << (c >> 2)))) mv.push({t: 'add', card: c});
+  }
+  mv.push({t: 'decline'});
+  return mv;
+}
+
+/* ---------- throw-in windows ---------- */
+/* Offers the window to the next eligible player who actually has something to
+   add, skipping the rest outright — asking a player who cannot legally add is a
+   wasted ply, and the search pays for every one of those. */
+function advanceThrower(st, from){
+  for(let i = 1; i <= st.players; i++){
+    const p = (from + i) % st.players;
+    if(st.out[p] || p === st.defender) continue;
+    if(st.declined & (1 << p)) continue;
+    if(hasThrowIn(st, p)){ st.turn = p; return true; }
+  }
+  return false;
+}
+function openWindow(st, phase){
+  st.phase = phase;
+  st.declined = 0;
+  /* Start the offer with the bout's attacker, so scan from the seat before. */
+  const from = (st.boutAttacker + st.players - 1) % st.players;
+  if(advanceThrower(st, from)) return;
+  closeWindow(st);
+}
+function closeWindow(st){
+  endBout(st, st.phase === 'pileOn');
+}
+
+/* ---------- bout end ---------- */
+function endBout(st, taken){
+  const pile = [];
+  for(let i = 0; i < st.atk.length; i++){
+    pile.push(st.atk[i]);
+    if(st.cov[i] >= 0) pile.push(st.cov[i]);
+  }
+  const defender = st.defender;
+  if(taken) for(const c of pile) give(st, defender, c);
+  else for(const c of pile) st.discard[c]++;
+  st.atk = []; st.cov = [];
+  /* Cards only ever leave the game on a successful defence. A long run of
+     takes is the one way play can cycle forever, in the endgame especially, so
+     it is capped and called a draw — which also makes the search tree finite. */
+  st.stale = taken ? st.stale + 1 : 0;
+
+  refill(st, defender);
+
+  /* Going out is scored, not just recorded: finishing early is the thing the
+     solver trades against when two lines are equally safe from last place. */
+  for(let i = 0; i < st.players; i++){
+    const p = (st.boutAttacker + i) % st.players;
+    if(!st.out[p] && st.hcount[p] === 0 && st.deck.length === 0){ st.out[p] = 1; st.finishOrder.push(p); }
+  }
+
+  if(st.stale > st.players * 4){
+    st.finished = true; st.draw = true;
+    return;
+  }
+
+  const live = activeCount(st);
+  if(live <= 1){
+    st.finished = true;
+    if(live === 1){
+      for(let p = 0; p < st.players; p++) if(!st.out[p]){ st.durak = p; st.finishOrder.push(p); }
+    } else st.draw = true;
+    return;
+  }
+  /* A defender who took is skipped; one who held the bout attacks next. */
+  const next = taken ? nextActive(st, defender) : (st.out[defender] ? nextActive(st, defender) : defender);
+  startBout(st, next);
+}
+
+/* Refill to seven: the bout's attacker first, round the table, defender last. */
+function refill(st, defender){
+  const order = [];
+  for(let i = 0; i < st.players; i++){
+    const p = (st.boutAttacker + i) % st.players;
+    if(p !== defender && !st.out[p]) order.push(p);
+  }
+  if(!st.out[defender]) order.push(defender);
+  for(const p of order){
+    while(st.hcount[p] < HAND_SIZE && st.deck.length){ give(st, p, st.deck.pop()); st.drawEpoch[p]++; }
+  }
+}
+
+/* ---------- applying a move ---------- */
+function applyMove(st, mv){
+  const p = st.turn;
+
+  if(mv.t === 'add'){
+    take(st, p, mv.card);
+    st.atk.push(mv.card); st.cov.push(-1);
+    st.declined = 0;
+    if(st.phase === 'pileOn'){
+      /* The defender is taking regardless; keep offering until nobody adds. */
+      if(!advanceThrower(st, p)) closeWindow(st);
+    } else {
+      st.phase = 'defend';
+      st.turn = st.defender;
+    }
+    return st;
+  }
+
+  if(mv.t === 'decline'){
+    st.declined |= 1 << p;
+    if(!advanceThrower(st, p)) closeWindow(st);
+    return st;
+  }
+
+  if(mv.t === 'cover'){
+    take(st, p, mv.card);
+    st.cov[firstUncovered(st)] = mv.card;
+    if(firstUncovered(st) < 0) openWindow(st, 'throw');
+    return st;
+  }
+
+  if(mv.t === 'pass'){
+    take(st, p, mv.card);
+    st.atk.push(mv.card); st.cov.push(-1);
+    st.defender = nextActive(st, st.defender);
+    st.turn = st.defender;
+    st.phase = 'defend';
+    st.declined = 0;
+    return st;
+  }
+
+  if(mv.t === 'take'){
+    openWindow(st, 'pileOn');
+    return st;
+  }
+
+  throw new Error('unknown move ' + mv.t);
+}
+
+/* ---------- invariants ---------- */
+/* Every card in the game, counted. Used as an assertion after every single
+   transition in the test suite — it catches a whole class of bookkeeping bug
+   that would otherwise show up much later as a wrong recommendation. */
+function census(st){
+  const v = new Uint8Array(NCARDS);
+  for(let p = 0; p < st.players; p++) for(let c = 0; c < NCARDS; c++) v[c] += st.hands[p][c];
+  for(let c = 0; c < NCARDS; c++) v[c] += st.discard[c];
+  for(const c of st.deck) if(c !== UNKNOWN) v[c]++;
+  for(const c of st.atk) v[c]++;
+  for(const c of st.cov) if(c >= 0) v[c]++;
+  return v;
+}
+/* Strict: only meaningful for a fully dealt world, where nothing is unknown. */
+function conserved(st){
+  if(unknownTotal(st) !== 0) return false;
+  const v = census(st);
+  for(let c = 0; c < NCARDS; c++) if(v[c] !== st.copies) return false;
+  for(let p = 0; p < st.players; p++){
+    let n = 0;
+    for(let c = 0; c < NCARDS; c++) n += st.hands[p][c];
+    if(n !== st.hcount[p]) return false;
+  }
+  return true;
+}
+
+/* ---------- the baseline policy ----------
+ * Sound, quick, and deliberately unsubtle: it is both the rollout policy the
+ * sampler leans on and the sparring partner the real solver has to beat.
+ */
+function cardCost(card, trump){
+  /* What it hurts to spend. Trumps are dear, and high trumps dearest. */
+  return (card & 3) === trump ? 100 + (card >> 2) : (card >> 2);
+}
+function greedyMove(st){
+  const p = st.turn, h = st.hands[p], trump = st.trump;
+
+  if(st.phase === 'open'){
+    let best = -1, bestScore = 1e9;
+    for(let c = 0; c < NCARDS; c++){
+      if(!h[c]) continue;
+      /* Lead the cheapest card, nudged toward ranks held more than once —
+         those are the ones that give throw-ins somewhere to go. */
+      let dup = 0;
+      for(let s = 0; s < NSUITS; s++) dup += h[(c >> 2) * 4 + s];
+      const score = cardCost(c, trump) * 4 - (dup - 1);
+      if(score < bestScore){ bestScore = score; best = c; }
+    }
+    return {t: 'add', card: best};
+  }
+
+  if(st.phase === 'defend'){
+    const target = st.atk[firstUncovered(st)];
+    let best = -1, bestScore = 1e9;
+    for(let c = 0; c < NCARDS; c++){
+      if(!h[c] || !beats(c, target, trump)) continue;
+      const score = cardCost(c, trump);
+      if(score < bestScore){ bestScore = score; best = c; }
+    }
+    /* Passing is nearly free when the card is cheap, and it hands the whole
+       pile to somebody else, so try it before spending a cover. */
+    if(uncoveredCount(st) === st.atk.length && st.atk.length < MAX_ATTACK){
+      const nd = nextActive(st, st.defender);
+      if(nd !== st.defender && st.atk.length + 1 <= st.hcount[nd]){
+        const r = target >> 2;
+        let pc = -1, pScore = 1e9;
+        for(let s = 0; s < NSUITS; s++){
+          const c = r * 4 + s;
+          if(h[c] && cardCost(c, trump) < pScore){ pScore = cardCost(c, trump); pc = c; }
+        }
+        if(pc >= 0 && (best < 0 || pScore <= bestScore)) return {t: 'pass', card: pc};
+      }
+    }
+    if(best < 0) return {t: 'take'};
+    /* Burning a trump to save a small pile is a bad trade — take it instead,
+       unless the deck is dry and shedding cards is the whole game. */
+    if(bestScore >= 100 && st.atk.length <= 1 && st.deck.length > 0 && (best >> 2) >= 8) return {t: 'take'};
+    return {t: 'cover', card: best};
+  }
+
+  /* throw / pileOn: pile on with cheap non-trumps, never break a trump open. */
+  const mask = tableRankMask(st);
+  let best = -1, bestScore = 1e9;
+  if(canAddMore(st)){
+    for(let c = 0; c < NCARDS; c++){
+      if(!h[c] || !(mask & (1 << (c >> 2)))) continue;
+      const score = cardCost(c, trump);
+      if(score < bestScore){ bestScore = score; best = c; }
+    }
+  }
+  if(best >= 0 && (bestScore < 100 || st.deck.length === 0)) return {t: 'add', card: best};
+  return {t: 'decline'};
+}
+
+/* Play a state out to the end under per-seat policies. Returns the state. */
+function playout(st, policyFor, cap){
+  let guard = cap || 20000;
+  while(!st.finished && guard-- > 0){
+    const pol = policyFor(st.turn) || greedyMove;
+    applyMove(st, pol(st));
+    if(st.bouts > 600){ st.finished = true; st.draw = true; break; }
+  }
+  return st;
+}
+
+return {
+  beats, emptyState, cloneState, newGame, startBout, give, take,
+  activeCount, nextActive, uncoveredCount, firstUncovered, tableRankMask,
+  canAddMore, hasThrowIn, legalMoves, applyMove, endBout, refill,
+  census, conserved, unknownTotal, cardCost, greedyMove, playout,
+};
+})();
+</script>
+<script>
+/* ==========================================================================
+   Durak Solver — belief tracking, world sampling, and search
+   Pure: no DOM.
+
+   The whole design rests on one property of Durak: every card that ever leaves
+   a hand leaves it face up. The only hidden information is which cards are
+   still held and which are still in the deck. So the advisor's partial view is
+   a perfectly ordinary engine state whose unknown cards sit in the UNKNOWN
+   slot, and "sampling a world" just means spending that slot on real cards.
+   Watching a defender scoop the table converts unknowns into knowledge for
+   free, because RULES.give() puts the actual cards in their hand.
+   ========================================================================== */
+const SOLVER = (() => {
+
+/* ---------- building the advisor's view ---------- */
+function newInfo(opts){
+  const players = opts.players, copies = opts.copies || 1;
+  const trumpCard = opts.trumpCard;
+  const st = RULES.emptyState(players, copies, suitOf(trumpCard), trumpCard);
+  const info = tableauInfo(players, copies);
+
+  st.deck = new Array(info.drawPile).fill(UNKNOWN);
+  st.deck[0] = trumpCard;               /* face up under the pile, and known */
+
+  st.me = opts.me;
+  for(const c of opts.myHand) RULES.give(st, opts.me, c);
+  for(let p = 0; p < players; p++){
+    if(p === opts.me) continue;
+    for(let i = 0; i < HAND_SIZE; i++) RULES.give(st, p, UNKNOWN);
+  }
+  st.evidence = [];
+  RULES.startBout(st, opts.firstAttacker === undefined ? 0 : opts.firstAttacker);
+  return st;
+}
+
+/* Your own draws are yours to see, but they come off the pile as unknowns like
+   everyone else's — so the app hands them back to the tracker here. */
+function reveal(st, p, cards){
+  for(const c of cards){
+    if(st.hands[p][UNKNOWN] <= 0) throw new Error('seat ' + p + ' has no unknown card left to name');
+    st.hands[p][UNKNOWN]--;
+    st.hands[p][c]++;
+  }
+  return st;
+}
+
+/* Cards nobody at the table has seen: the full deck less every known hand, the
+   discard, the table, and the one face-up card under the draw pile. */
+function unseenPool(st){
+  const v = new Int16Array(NCARDS);
+  for(let c = 0; c < NCARDS; c++) v[c] = st.copies;
+  for(let p = 0; p < st.players; p++) for(let c = 0; c < NCARDS; c++) v[c] -= st.hands[p][c];
+  for(let c = 0; c < NCARDS; c++) v[c] -= st.discard[c];
+  for(const c of st.atk) v[c]--;
+  for(const c of st.cov) if(c >= 0) v[c]--;
+  for(const c of st.deck) if(c !== UNKNOWN) v[c]--;
+  return v;
+}
+function poolSize(st){
+  const v = unseenPool(st);
+  let n = 0;
+  for(let c = 0; c < NCARDS; c++) n += v[c];
+  return n;
+}
+/* The books balance when the unseen cards exactly fill the unknown slots. */
+function balanced(st){
+  const v = unseenPool(st);
+  for(let c = 0; c < NCARDS; c++) if(v[c] < 0) return false;
+  return poolSize(st) === RULES.unknownTotal(st);
+}
+
+/* ---------- evidence ----------
+ * Weights come from measurement, not intuition: against baseline play a take
+ * holds in the real hand about 35% of the time against a 28% base rate, and a
+ * declined throw-in about 81% against 70%. Both beat chance, neither by much,
+ * so both are weighted lightly and evenly and neither is ever allowed to rule a
+ * world out. The calibration test re-measures this and fails if either stops
+ * carrying information at all.
+ *
+ * Both inferences here are soft on purpose. Taking when you could have covered
+ * is a real move, and so is sitting on a card you could have thrown in, so
+ * neither gets to rule a world out outright — they only make it less likely to
+ * be the one we reason from. Each is stamped with the holder's draw count, and
+ * stops applying the moment they draw, because the inference was about the hand
+ * they had then.
+ */
+const W_TAKE = 0.5, W_NOTHROW = 0.5;
+function observe(st, mv){
+  const p = st.turn;
+  if(mv.t === 'take'){
+    const facing = [];
+    for(let i = 0; i < st.atk.length; i++) if(st.cov[i] < 0) facing.push(st.atk[i]);
+    if(facing.length) st.evidence.push({t: 'take', p, cards: facing, epoch: st.drawEpoch[p], w: W_TAKE});
+  } else if(mv.t === 'decline'){
+    const mask = RULES.tableRankMask(st);
+    if(RULES.canAddMore(st)) st.evidence.push({t: 'nothrow', p, mask, epoch: st.drawEpoch[p], w: W_NOTHROW});
+  }
+  RULES.applyMove(st, mv);
+  /* Once a seat draws, everything inferred about their old hand is spent. */
+  if(st.evidence.length){
+    st.evidence = st.evidence.filter(e => e.epoch === st.drawEpoch[e.p] && !st.out[e.p]);
+  }
+  return st;
+}
+
+/* Can this hand cover every one of these attacks at once? Backtracking over at
+   most five targets, which is what the cap buys us. */
+function canCoverAll(hand, cards, trump, i){
+  i = i || 0;
+  if(i >= cards.length) return true;
+  const target = cards[i];
+  for(let c = 0; c < NCARDS; c++){
+    if(!hand[c] || !RULES.beats(c, target, trump)) continue;
+    hand[c]--;
+    const ok = canCoverAll(hand, cards, trump, i + 1);
+    hand[c]++;
+    if(ok) return true;
+  }
+  return false;
+}
+function evidenceCost(world, evidence){
+  let cost = 0;
+  for(const e of evidence){
+    if(e.t === 'take'){
+      if(world.hcount[e.p] >= e.cards.length && canCoverAll(world.hands[e.p], e.cards, world.trump, 0)) cost += e.w;
+    } else {
+      const h = world.hands[e.p];
+      let holds = false;
+      for(let r = 0; r < NRANKS && !holds; r++){
+        if(!(e.mask & (1 << r))) continue;
+        for(let s = 0; s < NSUITS; s++) if(h[r * 4 + s]){ holds = true; break; }
+      }
+      if(holds) cost += e.w;
+    }
+  }
+  return cost;
+}
+
+/* ---------- sampling ---------- */
+function dealWorld(st, pool, rnd){
+  shuffle(pool, rnd);
+  const w = RULES.cloneState(st);
+  let i = 0;
+  for(let p = 0; p < w.players; p++){
+    let n = w.hands[p][UNKNOWN];
+    w.hands[p][UNKNOWN] = 0;
+    while(n-- > 0) w.hands[p][pool[i++]]++;   /* hcount is unchanged: one for one */
+  }
+  for(let d = 0; d < w.deck.length; d++) if(w.deck[d] === UNKNOWN) w.deck[d] = pool[i++];
+  return w;
+}
+function makePool(st){
+  const v = unseenPool(st), pool = [];
+  for(let c = 0; c < NCARDS; c++){
+    if(v[c] < 0) throw new Error('more ' + cardName(c) + ' accounted for than exist');
+    for(let k = 0; k < v[c]; k++) pool.push(c);
+  }
+  if(pool.length !== RULES.unknownTotal(st)) throw new Error('unseen cards do not fill the unknown slots');
+  return pool;
+}
+/* Draw a world, and when there is evidence to honour, draw a few and keep the
+   one that contradicts the least of it. */
+function sampleWorld(st, pool, rnd, tries){
+  if(!st.evidence || !st.evidence.length) return dealWorld(st, pool, rnd);
+  let best = null, bestCost = Infinity;
+  const n = tries || 4;
+  for(let k = 0; k < n; k++){
+    const w = dealWorld(st, pool, rnd);
+    const cost = evidenceCost(w, st.evidence);
+    if(cost === 0) return w;
+    if(cost < bestCost){ bestCost = cost; best = w; }
+  }
+  return best;
+}
+
+/* ---------- scoring an outcome from one seat ---------- */
+/* Staying out of last place is the game, so it carries the weight. Finishing
+   early is folded in underneath it: among lines that are equally safe it is the
+   signal that actually separates them, and early in a six-handed game almost
+   everything is equally safe. */
+const RANK_WEIGHT = 0.25;
+function utility(st, me){
+  if(st.draw) return {notDurak: 1, rank: 0.5};
+  const notDurak = st.durak === me ? 0 : 1;
+  let idx = st.finishOrder.indexOf(me);
+  if(idx < 0) idx = st.players - 1;
+  return {notDurak, rank: st.players > 1 ? idx / (st.players - 1) : 0};
+}
+
+/* ---------- perfect-information Monte Carlo ---------- */
+/* Every candidate move is tried against the very same sampled worlds. Common
+   random numbers like this cancel most of the variance that would otherwise
+   swamp the differences between two reasonable moves. */
+const rolloutPolicy = () => RULES.greedyMove;
+
+/* A run is resumable: the UI adds worlds a slice at a time and can read the
+   standings after any of them, which is what makes the progress bar honest and
+   the stop button useful. */
+function newRun(st, opts){
+  opts = opts || {};
+  const moves = RULES.legalMoves(st);
+  return {
+    st, opts, me: st.me, moves,
+    pool: makePool(st),
+    rnd: mulberry32(opts.seed === undefined ? 0xd0da4 + st.bouts * 7919 + st.atk.length : opts.seed),
+    acc: moves.map(m => ({mv: m, notDurak: 0, rank: 0, n: 0})),
+    worlds: 0,
+  };
+}
+function runWorlds(run, n, deadline){
+  for(let k = 0; k < n; k++){
+    if(deadline && (k & 7) === 0 && performance.now() > deadline) break;
+    const world = sampleWorld(run.st, run.pool, run.rnd, run.opts.tries);
+    for(let i = 0; i < run.moves.length; i++){
+      const s = RULES.cloneState(world);
+      RULES.applyMove(s, run.moves[i]);
+      RULES.playout(s, rolloutPolicy);
+      const u = utility(s, run.me);
+      run.acc[i].notDurak += u.notDurak;
+      run.acc[i].rank += u.rank;
+      run.acc[i].n++;
+    }
+    run.worlds++;
+  }
+  return run;
+}
+function runResult(run){
+  const acc = run.acc.map(a => {
+    const nd = a.n ? a.notDurak / a.n : 0, rk = a.n ? a.rank / a.n : 1;
+    return {mv: a.mv, notDurak: nd, rank: rk, n: a.n, score: nd + RANK_WEIGHT * (1 - rk)};
+  });
+  acc.sort((x, y) => y.score - x.score);
+  return {moves: acc, worlds: run.worlds, mode: 'sampled'};
+}
+function pimc(st, opts){
+  opts = opts || {};
+  if(!RULES.legalMoves(st).length) return {moves: [], worlds: 0, mode: 'none'};
+  const run = newRun(st, opts);
+  runWorlds(run, opts.worlds || 400, opts.deadline);
+  return runResult(run);
+}
+
+/* ---------- exact endgame ----------
+ * Once the deck is dry and few enough cards are left, the position is small
+ * enough to solve outright rather than sample. Durak with three or more live
+ * players is not zero-sum, so this is max^n: at every node the player to move
+ * picks the line best for themselves, and the whole utility vector comes back.
+ */
+function stateKey(st){
+  let k = st.phase.charCodeAt(0) + '|' + st.turn + '|' + st.defender + '|' +
+          st.boutAttacker + '|' + st.declined + '|' + st.stale + '|' + st.finishOrder.join('') + '|';
+  for(let p = 0; p < st.players; p++){
+    for(let c = 0; c < NCARDS; c++) if(st.hands[p][c]) k += c + (st.hands[p][c] > 1 ? 'x' : '') + '.';
+    k += '/';
+  }
+  return k + '|' + st.atk.join(',') + '|' + st.cov.join(',');
+}
+/* Returns 2n numbers: each seat's blended score, then each seat's bare chance
+   of dodging last place. Carrying both up the tree keeps the headline number
+   the UI shows exact, rather than something reverse-engineered from the blend. */
+function exactSearch(st, memo, budget){
+  if(st.finished){
+    const v = new Float64Array(st.players * 2);
+    for(let p = 0; p < st.players; p++){
+      const u = utility(st, p);
+      v[p] = u.notDurak + RANK_WEIGHT * (1 - u.rank);
+      v[st.players + p] = u.notDurak;
+    }
+    return v;
+  }
+  if(--budget.n < 0) throw new Error('budget');
+  const key = stateKey(st);
+  const hit = memo.get(key);
+  if(hit) return hit;
+
+  const moves = RULES.legalMoves(st);
+  const mover = st.turn;
+  let best = null;
+  for(const m of moves){
+    const s = RULES.cloneState(st);
+    RULES.applyMove(s, m);
+    const v = exactSearch(s, memo, budget);
+    if(!best || v[mover] > best[mover]) best = v;
+  }
+  memo.set(key, best);
+  return best;
+}
+/* Small enough to solve? Three things have to hold. The deck must be dry, so
+   no new cards arrive. The tree has to be one we can finish. And — the part
+   that is easy to get wrong — little enough may still be unseen, because
+   searching twelve guesses at a hand of eleven unknown cards is not solving
+   anything; it is sampling badly. Where the uncertainty is real, hundreds of
+   sampled worlds beat a dozen exhaustively searched ones. */
+function endgameReady(st){
+  if(st.deck.length) return false;
+  let live = 0, cards = 0;
+  for(let p = 0; p < st.players; p++) if(!st.out[p]){ live++; cards += st.hcount[p]; }
+  if(live > 3 || cards > 12) return false;
+  return poolSize(st) <= 8;
+}
+/* Solve every deal of the unseen cards that is still possible, then average.
+   With the deck dry there is usually little left unseen — often nothing, in
+   which case this is a single exact answer rather than an average of many. */
+function exact(st, opts){
+  opts = opts || {};
+  const me = st.me;
+  const moves = RULES.legalMoves(st);
+  const pool = makePool(st);
+  const rnd = mulberry32(opts.seed === undefined ? 0x3ac7 + st.bouts : opts.seed);
+  /* Nothing unseen means one deal is the whole truth, not a sample of it. */
+  const certain = pool.length === 0;
+  const deals = certain ? 1 : (opts.deals || 20);
+  const budget = {n: opts.nodes || 150000};
+  const acc = moves.map(m => ({mv: m, notDurak: 0, score: 0, n: 0}));
+
+  for(let d = 0; d < deals; d++){
+    const world = pool.length === 0 ? RULES.cloneState(st) : sampleWorld(st, pool, rnd, opts.tries);
+    const memo = new Map();
+    for(let i = 0; i < moves.length; i++){
+      const s = RULES.cloneState(world);
+      RULES.applyMove(s, moves[i]);
+      const v = exactSearch(s, memo, budget);   /* throws on budget; caller falls back */
+      acc[i].score += v[me];
+      acc[i].notDurak += v[st.players + me];
+      acc[i].n++;
+    }
+  }
+  for(const a of acc){
+    a.score /= a.n;
+    a.notDurak /= a.n;
+    a.rank = 1 - (a.score - a.notDurak) / RANK_WEIGHT;
+  }
+  acc.sort((x, y) => y.score - x.score);
+  return {moves: acc, worlds: deals, mode: 'exact', certain, unseen: pool.length};
+}
+
+/* ---------- the one entry point the UI calls ---------- */
+function evaluate(st, opts){
+  opts = opts || {};
+  if(st.turn !== st.me) throw new Error('it is not your move');
+  if(!balanced(st)) throw new Error('the cards entered do not add up');
+  if(opts.mode !== 'sampled' && endgameReady(st)){
+    try { return exact(st, opts); }
+    catch(e){ if(e.message !== 'budget') throw e; }   /* too big after all — sample it */
+  }
+  return pimc(st, opts);
+}
+
+/* Same work, handed out in slices so the page keeps painting. Mirrors how the
+   test harness yields between cases. */
+function evaluateAsync(st, opts, onProgress, done){
+  opts = Object.assign({}, opts);
+  if(st.turn !== st.me) return done(null, new Error('it is not your move'));
+  if(!balanced(st)) return done(null, new Error('the cards entered do not add up'));
+
+  if(opts.mode !== 'sampled' && endgameReady(st)){
+    try { return done(exact(st, opts)); }
+    catch(e){ if(e.message !== 'budget') return done(null, e); }
+  }
+
+  const want = opts.worlds || 400, slice = opts.slice || 32;
+  let run;
+  try { run = newRun(st, opts); }
+  catch(e){ return done(null, e); }
+  if(!run.moves.length) return done({moves: [], worlds: 0, mode: 'none'});
+
+  (function step(){
+    if(opts.cancelled && opts.cancelled()) return done(runResult(run));
+    runWorlds(run, Math.min(slice, want - run.worlds), performance.now() + 60);
+    if(onProgress) onProgress(run.worlds, want);
+    if(run.worlds >= want) return done(runResult(run));
+    setTimeout(step, 0);
+  })();
+}
+
+/* ---------- labels ---------- */
+function moveLabel(mv, st){
+  if(mv.t === 'take') return 'Take the table';
+  if(mv.t === 'decline') return st && st.phase === 'pileOn' ? 'Add nothing more' : 'Throw in nothing';
+  if(mv.t === 'cover') return 'Cover with ' + cardName(mv.card);
+  if(mv.t === 'pass') return 'Pass on with ' + cardName(mv.card);
+  if(mv.t === 'add') return (st && st.phase === 'open' ? 'Lead ' : 'Throw in ') + cardName(mv.card);
+  return mv.t;
+}
+
+return {
+  newInfo, reveal, unseenPool, poolSize, balanced, observe, canCoverAll, evidenceCost,
+  makePool, dealWorld, sampleWorld, utility, newRun, runWorlds, runResult,
+  pimc, exact, exactSearch,
+  endgameReady, stateKey, evaluate, evaluateAsync, moveLabel, RANK_WEIGHT,
+  W_TAKE, W_NOTHROW,
+};
+})();
+</script>
+<script src="tests.js"></script>
+</body>
+</html>
