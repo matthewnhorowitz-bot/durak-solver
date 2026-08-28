@@ -636,8 +636,8 @@ function balanced(st){
 
 /* ---------- evidence ----------
  * Weights come from measurement, not intuition: against baseline play a take
- * holds in the real hand about 35% of the time against a 28% base rate, and a
- * declined throw-in about 81% against 70%. Both beat chance, neither by much,
+ * holds in the real hand about 35% of the time against a 24% base rate, and a
+ * declined throw-in about 82% against 72%. Both beat chance, neither by much,
  * so both are weighted lightly and evenly and neither is ever allowed to rule a
  * world out. The calibration test re-measures this and fails if either stops
  * carrying information at all.
@@ -652,13 +652,18 @@ function balanced(st){
 const W_TAKE = 0.5, W_NOTHROW = 0.5;
 function observe(st, mv){
   const p = st.turn;
-  if(mv.t === 'take'){
-    const facing = [];
-    for(let i = 0; i < st.atk.length; i++) if(st.cov[i] < 0) facing.push(st.atk[i]);
-    if(facing.length) st.evidence.push({t: 'take', p, cards: facing, epoch: st.drawEpoch[p], w: W_TAKE});
-  } else if(mv.t === 'decline'){
-    const mask = RULES.tableRankMask(st);
-    if(RULES.canAddMore(st)) st.evidence.push({t: 'nothrow', p, mask, epoch: st.drawEpoch[p], w: W_NOTHROW});
+  /* Nothing is ever inferred about your own hand. It is already known, so such
+     an item cannot narrow anything — all it does is stop the sampler
+     recognising a world that honours every inference, making it draw four
+     candidates where one would have done. */
+  if(p !== st.me){
+    if(mv.t === 'take'){
+      const facing = [];
+      for(let i = 0; i < st.atk.length; i++) if(st.cov[i] < 0) facing.push(st.atk[i]);
+      if(facing.length) st.evidence.push({t: 'take', p, cards: facing, epoch: st.drawEpoch[p], w: W_TAKE});
+    } else if(mv.t === 'decline' && RULES.canAddMore(st)){
+      st.evidence.push({t: 'nothrow', p, mask: RULES.tableRankMask(st), epoch: st.drawEpoch[p], w: W_NOTHROW});
+    }
   }
   RULES.applyMove(st, mv);
   /* Once a seat draws, everything inferred about their old hand is spent. */
@@ -924,6 +929,11 @@ function evaluateAsync(st, opts, onProgress, done){
   }
 
   const want = opts.worlds || 400, slice = opts.slice || 32;
+  /* A wall-clock stop as well as a world count: on a slow phone at a table the
+     answer wanted is a good one now, not a better one after ten seconds. The
+     run is resumable, so stopping early just means fewer worlds behind the
+     same numbers. */
+  const until = performance.now() + (opts.maxMs || 4000);
   let run;
   try { run = newRun(st, opts); }
   catch(e){ return done(null, e); }
@@ -933,7 +943,7 @@ function evaluateAsync(st, opts, onProgress, done){
     if(opts.cancelled && opts.cancelled()) return done(runResult(run));
     runWorlds(run, Math.min(slice, want - run.worlds), performance.now() + 60);
     if(onProgress) onProgress(run.worlds, want);
-    if(run.worlds >= want) return done(runResult(run));
+    if(run.worlds >= want || performance.now() > until) return done(runResult(run));
     setTimeout(step, 0);
   })();
 }
