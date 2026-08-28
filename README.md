@@ -31,6 +31,35 @@ no network. Open **index.html** and play.
 Every one of these is a named constant in `parts/b_data.html` or a single
 branch in `parts/c_rules.html`, so a house rule is a small edit.
 
+## Keeping up in a big game
+
+Six-handed, the table moves faster than anyone can log it, so three things are
+built for that:
+
+- **A bout's throw-ins are one step, not one per player.** Tap the card you saw
+  land, whoever put it there, or tap *Nobody added anything* to close the round
+  out in a single tap.
+- **It advises before the action reaches you.** Where your next decision can be
+  reached by assuming nobody else throws anything in, the app works it out and
+  shows it under *If it comes to you*, so you can decide while the table is
+  still moving. It re-checks against what actually happens. Where an opponent
+  would have to attack or defend first, it says nothing rather than inventing
+  their card — that covers roughly one moment in six.
+- **The hand read is always on.** Under each of your cards, how many cards that
+  beat it are still out; how many trumps are still against you; which ranks are
+  spent and so can never be thrown at you again. No sampling, no search, and
+  nothing waiting on anyone else's move.
+
+### Who threw it in
+
+When more than one seat could have played a card, the app asks which. It is
+worth answering. Card counts decide how big a bout may get and when a seat goes
+out, so a wrong one slowly pulls the running order out of step: answering
+*Not sure* every time held a game together in only 2 of 12 trials, against 8 of
+8 when the seats were named. When you do use it, the counts beside each seat are
+editable with − and +, and correcting one moves a single unnamed card between
+two seats rather than inventing anything.
+
 ## How it decides
 
 Every card that leaves a hand in Durak leaves it face up. The only hidden
@@ -80,6 +109,11 @@ transition, move generation against a deliberately naive reference, the bout
 caps and pass chains, ten thousand self-play games across all eight table
 sizes, and the tracker's soundness — that it never rules out what actually
 happened, and that every card it claims as known is truly held.
+
+It also covers the two pieces that let you get ahead of the table: that the
+look-ahead lands on exactly the position the real declines lead to and never
+touches your hand, and that the hand read's threat counts agree card for card
+with the real hands and the real pile.
 
 `test/index.html?strength` adds the trial that matters most: sixty paired
 games per table size where one seat uses the solver and the rest play the

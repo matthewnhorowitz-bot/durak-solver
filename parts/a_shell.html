@@ -130,6 +130,7 @@
   .muted{color:var(--ink2)} .small{font-size:13px}
   .note{font-size:13px; color:var(--ink2); margin-top:6px}
   .err{background:var(--redSoft); border-color:var(--red); color:var(--red)}
+  .warnp{background:var(--warnSoft); border-color:var(--warn); color:var(--warn)}
 
   /* ---------- seats ---------- */
   .seats{display:flex; flex-wrap:wrap; gap:6px}
@@ -139,6 +140,13 @@
   }
   .seat .nm{display:flex; align-items:center; gap:5px; font-weight:650; font-size:13.5px}
   .seat .ct{margin-left:auto; font-size:12px; color:var(--ink2); font-variant-numeric:tabular-nums}
+  .seat .ct.fix{display:inline-flex; align-items:center; gap:3px}
+  .seat .ct.fix b{min-width:12px; text-align:center; color:var(--ink); font-size:13px}
+  .seat .ct.fix button{
+    width:19px; height:19px; padding:0; line-height:1; border-radius:5px;
+    border:1px solid var(--line2); background:var(--surface); color:var(--ink2); font-size:13px;
+  }
+  .seat .ct.fix button:hover{border-color:var(--ink3); color:var(--ink)}
   .seat.me{border-color:var(--felt2)}
   .seat.turn{background:var(--goldSoft); border-color:var(--gold)}
   .seat.def{background:var(--redSoft); border-color:var(--red)}
@@ -190,6 +198,17 @@
   .bar{grid-column:1/-1; height:4px; border-radius:3px; background:var(--sunken); overflow:hidden}
   .bar i{display:block; height:100%; background:var(--ink3)}
   .mv.top .bar i{background:var(--good)}
+  .panel.prov{border-style:dashed; background:var(--sunken)}
+  .panel.prov .mv.top{background:var(--goldSoft); border-color:var(--gold)}
+  .panel.prov .mv.top .pct{color:var(--goldInk,var(--warn))}
+  .panel.prov .mv.top .bar i{background:var(--gold)}
+
+  .intel{display:flex; flex-wrap:wrap; gap:6px}
+  .hc{display:flex; flex-direction:column; align-items:center; gap:2px}
+  .hc .n{font-size:11px; font-weight:700; color:var(--ink3); font-variant-numeric:tabular-nums}
+  .hc.safe .n{color:var(--good)}
+  .hc.safe .card{box-shadow:0 0 0 1.5px var(--good)}
+
   .prog{height:5px; border-radius:3px; background:var(--sunken); overflow:hidden; margin-top:8px}
   .prog i{display:block; height:100%; background:var(--felt2); transition:width .12s linear}
 

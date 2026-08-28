@@ -133,6 +133,7 @@
   .muted{color:var(--ink2)} .small{font-size:13px}
   .note{font-size:13px; color:var(--ink2); margin-top:6px}
   .err{background:var(--redSoft); border-color:var(--red); color:var(--red)}
+  .warnp{background:var(--warnSoft); border-color:var(--warn); color:var(--warn)}
 
   /* ---------- seats ---------- */
   .seats{display:flex; flex-wrap:wrap; gap:6px}
@@ -142,6 +143,13 @@
   }
   .seat .nm{display:flex; align-items:center; gap:5px; font-weight:650; font-size:13.5px}
   .seat .ct{margin-left:auto; font-size:12px; color:var(--ink2); font-variant-numeric:tabular-nums}
+  .seat .ct.fix{display:inline-flex; align-items:center; gap:3px}
+  .seat .ct.fix b{min-width:12px; text-align:center; color:var(--ink); font-size:13px}
+  .seat .ct.fix button{
+    width:19px; height:19px; padding:0; line-height:1; border-radius:5px;
+    border:1px solid var(--line2); background:var(--surface); color:var(--ink2); font-size:13px;
+  }
+  .seat .ct.fix button:hover{border-color:var(--ink3); color:var(--ink)}
   .seat.me{border-color:var(--felt2)}
   .seat.turn{background:var(--goldSoft); border-color:var(--gold)}
   .seat.def{background:var(--redSoft); border-color:var(--red)}
@@ -193,6 +201,17 @@
   .bar{grid-column:1/-1; height:4px; border-radius:3px; background:var(--sunken); overflow:hidden}
   .bar i{display:block; height:100%; background:var(--ink3)}
   .mv.top .bar i{background:var(--good)}
+  .panel.prov{border-style:dashed; background:var(--sunken)}
+  .panel.prov .mv.top{background:var(--goldSoft); border-color:var(--gold)}
+  .panel.prov .mv.top .pct{color:var(--goldInk,var(--warn))}
+  .panel.prov .mv.top .bar i{background:var(--gold)}
+
+  .intel{display:flex; flex-wrap:wrap; gap:6px}
+  .hc{display:flex; flex-direction:column; align-items:center; gap:2px}
+  .hc .n{font-size:11px; font-weight:700; color:var(--ink3); font-variant-numeric:tabular-nums}
+  .hc.safe .n{color:var(--good)}
+  .hc.safe .card{box-shadow:0 0 0 1.5px var(--good)}
+
   .prog{height:5px; border-radius:3px; background:var(--sunken); overflow:hidden; margin-top:8px}
   .prog i{display:block; height:100%; background:var(--felt2); transition:width .12s linear}
 
@@ -824,6 +843,40 @@ function reveal(st, p, cards){
   return st;
 }
 
+/* Move one unnamed card between two seats, which is what correcting a hand
+   count actually is. Crediting a thrown-in card to the wrong player is the one
+   error the app can make on its own — you can see what landed on the table
+   without seeing whose hand it came from, so the app guesses — and this is how
+   you put it right. It never invents or destroys a card: one seat's unknown
+   pool loses a card and another's gains it, so the pack still adds up. */
+function shiftUnknown(st, from, to){
+  if(from === to) return st;
+  if(from === st.me || to === st.me) throw new Error('your own hand is named card by card, so it cannot be counted off');
+  if(st.hands[from][UNKNOWN] <= 0) throw new Error('every card ' + from + ' holds is already named');
+  st.hands[from][UNKNOWN]--; st.hcount[from]--;
+  st.hands[to][UNKNOWN]++;   st.hcount[to]++;
+  return st;
+}
+/* The seat most plausibly holding one card too many, and the one holding one
+   too few — used when you tell the app a count is wrong without saying which
+   other seat is wrong to match. */
+function busiestUnknown(st, exclude){
+  let best = -1;
+  for(let p = 0; p < st.players; p++){
+    if(p === exclude || p === st.me || st.out[p] || st.hands[p][UNKNOWN] <= 0) continue;
+    if(best < 0 || st.hands[p][UNKNOWN] > st.hands[best][UNKNOWN]) best = p;
+  }
+  return best;
+}
+function leanestUnknown(st, exclude){
+  let best = -1;
+  for(let p = 0; p < st.players; p++){
+    if(p === exclude || p === st.me || st.out[p]) continue;
+    if(best < 0 || st.hands[p][UNKNOWN] < st.hands[best][UNKNOWN]) best = p;
+  }
+  return best;
+}
+
 /* Cards nobody at the table has seen: the full deck less every known hand, the
    discard, the table, and the one face-up card under the draw pile. */
 function unseenPool(st){
@@ -1163,6 +1216,77 @@ function evaluateAsync(st, opts, onProgress, done){
   })();
 }
 
+/* ---------- getting ahead of the table ----------
+ * Waiting for four other people to finish before the app will say anything is
+ * no use in a big game. Where your next decision can be reached by assuming
+ * nobody else throws anything in — much the commonest continuation, and the
+ * only one that can be assumed without inventing an opponent's card — this
+ * returns that position, so the advice can be worked out and shown before the
+ * action gets round to you. It returns null rather than guessing whenever an
+ * opponent would have to attack or defend first, or when you would have drawn
+ * cards you have not yet named: a provisional answer is worth having, an
+ * invented one is not.
+ */
+function nextOwnDecision(st){
+  if(st.finished || st.turn === st.me) return null;
+  const s = RULES.cloneState(st);
+  let guard = st.players * 3 + 6;
+  while(!s.finished && s.turn !== s.me){
+    if(guard-- <= 0) return null;
+    if(s.phase !== 'throw' && s.phase !== 'pileOn') return null;
+    RULES.applyMove(s, {t: 'decline'});
+  }
+  if(s.finished || s.turn !== s.me) return null;
+  if(s.hands[s.me][UNKNOWN] > 0) return null;
+  return balanced(s) ? s : null;
+}
+
+/* ---------- what your hand is worth, right now ----------
+ * No sampling and no search: this is the counting a good player does in their
+ * head and loses track of by the fourth bout. It needs nothing from the other
+ * players, so it stands whether or not the log has caught up with the table.
+ */
+function handIntel(st){
+  const me = st.me, pool = unseenPool(st);
+  /* Every copy that is not in your hand, not discarded and not on the table —
+     so: somewhere in an opponent's hand, or still in the pile. The unseen pool
+     is the bulk of it, but two kinds of card have to be added back: the ones an
+     opponent is known to hold, and the face-up trump under the pile. That last
+     one is not unseen — you are looking at it — but it is still to come, and a
+     player counting threats counts it. */
+  const live = new Int16Array(NCARDS);
+  for(let c = 0; c < NCARDS; c++){
+    live[c] = pool[c];
+    for(let p = 0; p < st.players; p++) if(p !== me) live[c] += st.hands[p][c];
+  }
+  for(const c of st.deck) if(c !== UNKNOWN) live[c]++;
+  const cards = [];
+  for(let c = 0; c < NCARDS; c++){
+    let beaters = 0;
+    for(let d = 0; d < NCARDS; d++) if(live[d] > 0 && RULES.beats(d, c, st.trump)) beaters += live[d];
+    for(let k = 0; k < st.hands[me][c]; k++) cards.push({card: c, beaters});
+  }
+  const isTrump = c => (c & 3) === st.trump ? 1 : 0;
+  cards.sort((a, b) => isTrump(a.card) - isTrump(b.card) ||
+                       suitOf(a.card) - suitOf(b.card) || rankOf(a.card) - rankOf(b.card));
+
+  let trumpsOut = 0, myTrumps = 0;
+  for(let c = 0; c < NCARDS; c++){
+    if(suitOf(c) !== st.trump) continue;
+    trumpsOut += live[c];
+    myTrumps += st.hands[me][c];
+  }
+  /* A rank with every copy accounted for can never be thrown in again — which
+     is exactly what caps how big a bout against you can get. */
+  const deadRanks = [];
+  for(let r = 0; r < NRANKS; r++){
+    let n = 0;
+    for(let q = 0; q < NSUITS; q++) n += live[r * 4 + q];
+    if(!n) deadRanks.push(r);
+  }
+  return {cards, trumpsOut, myTrumps, deadRanks, live};
+}
+
 /* ---------- labels ---------- */
 function moveLabel(mv, st){
   if(mv.t === 'take') return 'Take the table';
@@ -1174,10 +1298,12 @@ function moveLabel(mv, st){
 }
 
 return {
-  newInfo, reveal, unseenPool, poolSize, balanced, observe, canCoverAll, evidenceCost,
+  newInfo, reveal, shiftUnknown, busiestUnknown, leanestUnknown,
+  unseenPool, poolSize, balanced, observe, canCoverAll, evidenceCost,
   makePool, dealWorld, sampleWorld, utility, newRun, runWorlds, runResult,
   pimc, exact, exactSearch,
   endgameReady, stateKey, evaluate, evaluateAsync, moveLabel, RANK_WEIGHT,
+  nextOwnDecision, handIntel,
   W_TAKE, W_NOTHROW,
 };
 })();
@@ -1195,10 +1321,15 @@ const app = {
   setup: {players: 4, copies: 1, trumpCard: -1, hand: [], first: 0, names: []},
   info: null,
   log: [],               /* every observation, in order — the source of truth */
-  advice: null, computing: false, progress: 0, cancel: false,
+  advice: null, computing: false, progress: 0,
+  adviceState: null,     /* the position the advice refers to — real, or looked ahead */
+  provisional: false,
   pick: null,            /* a card tapped that could be two different moves */
+  pickSeat: null,        /* a thrown-in card, waiting to be credited to a seat */
   draw: null,            /* cards I drew that still need naming */
   error: null,
+  adjusted: null,        /* a seat whose count the app just corrected itself */
+  guessed: null,         /* a seat the app credited a card to on its own */
   me: 0,
 };
 
@@ -1314,34 +1445,81 @@ function pileSize(st){
   for(const c of st.cov) if(c >= 0) n++;
   return n;
 }
-/* Which cards this seat could conceivably lay right now: for you, exactly your
-   legal moves; for anyone else, any card the public record has not already
-   spoken for. */
+/* Which cards could be laid right now.
+   For your own attack or defence, exactly your legal moves. For an opponent's,
+   any card the public record has not already spoken for. And in a throw-in
+   window, the union across every seat still entitled to add — because from one
+   chair you can see what lands on the table but not reliably who put it there,
+   so the app must take the card without demanding the player. */
 function playable(st, seat){
   const ok = new Uint8Array(NCARDS);
+  const pool = SOLVER.unseenPool(st);
+  const couldHold = (p, c) => p === app.me
+    ? st.hands[p][c] > 0
+    : st.hands[p][c] > 0 || (st.hands[p][UNKNOWN] > 0 && pool[c] > 0);
+
+  if(st.phase === 'throw' || st.phase === 'pileOn'){
+    /* Five cards to a bout is a rule and holds absolutely. "No more uncovered
+       cards than the defender is holding" is not a rule the app can enforce
+       against you — it rests on a count the app had to guess at, and you are
+       the one looking at the table. So that half is left open here and the
+       count is corrected on the way in instead. */
+    if(st.atk.length >= MAX_ATTACK) return ok;
+    const mask = RULES.tableRankMask(st);
+    for(let p = 0; p < st.players; p++){
+      if(st.out[p] || p === st.defender || (st.declined & (1 << p))) continue;
+      for(let c = 0; c < NCARDS; c++) if((mask & (1 << rankOf(c))) && couldHold(p, c)) ok[c] = 1;
+    }
+    return ok;
+  }
   if(seat === app.me){
     for(const m of RULES.legalMoves(st)) if(m.card !== undefined) ok[m.card] = 1;
     return ok;
   }
-  const pool = SOLVER.unseenPool(st);
-  const h = st.hands[seat];
-  const avail = c => h[c] > 0 || (h[UNKNOWN] > 0 && pool[c] > 0);
-
   if(st.phase === 'defend'){
     const target = st.atk[RULES.firstUncovered(st)];
     for(let c = 0; c < NCARDS; c++){
-      if(!avail(c)) continue;
+      if(!couldHold(seat, c)) continue;
       if(RULES.beats(c, target, st.trump) || rankOf(c) === rankOf(target)) ok[c] = 1;
     }
     return ok;
   }
-  if(st.phase === 'open'){
-    for(let c = 0; c < NCARDS; c++) if(avail(c)) ok[c] = 1;
-    return ok;
-  }
-  const mask = RULES.tableRankMask(st);
-  if(RULES.canAddMore(st)) for(let c = 0; c < NCARDS; c++) if(avail(c) && (mask & (1 << rankOf(c)))) ok[c] = 1;
+  for(let c = 0; c < NCARDS; c++) if(couldHold(seat, c)) ok[c] = 1;
   return ok;
+}
+
+/* Seats still entitled to throw in, in play order from the bout's attacker. */
+function throwers(st, card){
+  const out = [];
+  for(let i = 0; i < st.players; i++){
+    const p = (st.boutAttacker + i) % st.players;
+    if(st.out[p] || p === st.defender || (st.declined & (1 << p))) continue;
+    if(card !== undefined){
+      const pool = SOLVER.unseenPool(st);
+      const could = p === app.me ? st.hands[p][card] > 0
+                                 : st.hands[p][card] > 0 || (st.hands[p][UNKNOWN] > 0 && pool[card] > 0);
+      if(!could) continue;
+    }
+    out.push(p);
+  }
+  return out;
+}
+
+/* Who to credit a thrown-in card to when you did not catch who played it.
+   A seat already known to hold that very card is the answer if there is one;
+   otherwise the first seat, in play order from the attacker, who could. The
+   choice only ever moves a card between two unknown pools, so a wrong guess
+   costs a little accuracy in the hand counts and can never invent a card in
+   somebody's hand. */
+function pickThrower(st, card){
+  let fallback = -1;
+  for(let i = 0; i < st.players; i++){
+    const p = (st.boutAttacker + i) % st.players;
+    if(st.out[p] || p === st.defender || (st.declined & (1 << p))) continue;
+    if(st.hands[p][card] > 0) return p;
+    if(fallback < 0 && (p === app.me ? st.hands[p][card] > 0 : st.hands[p][UNKNOWN] > 0)) fallback = p;
+  }
+  return fallback;
 }
 
 function seatsHTML(st){
@@ -1359,9 +1537,20 @@ function seatsHTML(st){
     const known = [];
     for(let c = 0; c < NCARDS; c++) for(let k = 0; k < st.hands[p][c]; k++) known.push(c);
     known.sort((a, b) => (suitOf(a) - suitOf(b)) || (rankOf(a) - rankOf(b)));
+    /* The count is editable for anyone but you. When the app has to guess who
+       threw a card in it will sometimes guess wrong, and the number on the
+       table is the thing you can actually see — so it wins. */
+    const fixable = p !== app.me && !st.out[p] && !st.finished;
     h += '<div class="' + cls.join(' ') + '"><div class="nm">' + esc(seatName(p)) +
          (role ? ' <span class="role">' + role + '</span>' : '') +
-         '<span class="ct">' + st.hcount[p] + '</span></div>';
+         (fixable
+           ? '<span class="ct fix"><button data-count="' + p + '" data-d="-1" title="' +
+             esc(seatName(p) + ' is holding one fewer than this') + '">−</button>' +
+             '<b>' + st.hcount[p] + '</b>' +
+             '<button data-count="' + p + '" data-d="1" title="' +
+             esc(seatName(p) + ' is holding one more than this') + '">+</button></span>'
+           : '<span class="ct">' + st.hcount[p] + '</span>') +
+         '</div>';
     if(known.length){
       h += '<div class="known">' + known.map(c =>
         cardHTML(c, {small: true, trump: suitOf(c) === st.trump})).join('') + '</div>';
@@ -1398,13 +1587,10 @@ function promptHTML(st){
   }
   if(st.phase === 'pileOn'){
     const d = esc(seatName(st.defender));
-    return (st.defender === app.me ? 'You are' : d + ' is') + ' taking. ' +
-      (mine ? 'You may still throw in — tap the card, or add nothing.'
-            : who + ' may still throw in — tap the card they added, or say they added nothing.');
+    return (st.defender === app.me ? 'You are' : d + ' is') +
+      ' taking. Anyone else may still throw in — tap the card, whoever played it.';
   }
-  return 'Everything is covered. ' +
-    (mine ? 'You may throw in — tap the card, or throw in nothing.'
-          : who + ' may throw in — tap the card they added, or say they passed.');
+  return 'Everything is covered. Anyone may throw in — tap the card, whoever played it.';
 }
 
 function actionsHTML(st){
@@ -1414,7 +1600,7 @@ function actionsHTML(st){
     h += '<button class="btn dan" data-mv="take">' + (mine ? 'I take the table' : seatName(st.turn) + ' took the table') +
          ' (' + pileSize(st) + ')</button>';
   } else if(st.phase === 'throw' || st.phase === 'pileOn'){
-    h += '<button class="btn" data-mv="decline">' + (mine ? 'I throw in nothing' : seatName(st.turn) + ' threw in nothing') + '</button>';
+    h += '<button class="btn" data-mv="close">Nobody added anything</button>';
   }
   h += '<span class="sp" style="flex:1"></span>';
   h += '<button class="btn sm" data-act="undo"' + (app.log.length ? '' : ' disabled') + '>Undo</button>';
@@ -1436,10 +1622,18 @@ function why(m, best, st){
   }
   return bits.join(' · ');
 }
-function adviceHTML(st){
+function adviceHTML(){
   if(app.draw) return '';
-  if(st.turn !== app.me) return '';
-  let h = '<div class="panel"><h2>Your move</h2>';
+  const st = app.adviceState || app.info;
+  const prov = app.provisional;
+  if(!app.advice && !app.computing) return '';
+
+  let h = '<div class="panel' + (prov ? ' prov' : '') + '"><h2>' +
+          (prov ? 'If it comes to you' : 'Your move') + '</h2>';
+  if(prov){
+    h += '<div class="note" style="margin:0 0 8px">Worked out for the position you would face if nobody else adds anything — ' +
+         'so you can decide before the table gets round to you. It is re-checked against what actually happens.</div>';
+  }
   if(!app.advice){
     h += '<div class="muted small">Working it out…</div>' +
          '<div class="prog"><i style="width:' + Math.round(app.progress * 100) + '%"></i></div>';
@@ -1465,6 +1659,29 @@ function adviceHTML(st){
        '</div>';
   if(app.computing) h += '<div class="prog"><i style="width:' + Math.round(app.progress * 100) + '%"></i></div>';
   return h + '</div>';
+}
+
+/* The counting a good player does in their head, kept up whether or not the
+   log has caught up with the table. Nothing here waits on anyone else's move. */
+function handPanelHTML(st){
+  if(st.finished || !st.hcount[app.me]) return '';
+  if(st.hands[app.me][UNKNOWN] > 0) return '';
+  const it = SOLVER.handIntel(st);
+  let h = '<div class="panel"><h2>Your hand</h2><div class="intel">';
+  for(const e of it.cards){
+    const safe = e.beaters === 0;
+    h += '<div class="hc' + (safe ? ' safe' : '') + '">' +
+         cardHTML(e.card, {trump: suitOf(e.card) === st.trump}) +
+         '<span class="n">' + (safe ? 'safe' : e.beaters) + '</span></div>';
+  }
+  h += '</div><div class="note">The number under each card is how many cards that beat it are still ' +
+       'out — in a hand or in the pile. <b>' + it.trumpsOut + '</b> trump' + (it.trumpsOut === 1 ? '' : 's') +
+       ' still out against your <b>' + it.myTrumps + '</b>.';
+  if(it.deadRanks.length){
+    h += ' Spent ranks, which can never be thrown in again: <b>' +
+         it.deadRanks.map(r => RANK_NAMES[r]).join(' ') + '</b>.';
+  }
+  return h + '</div></div>';
 }
 
 function drawHTML(st){
@@ -1506,11 +1723,30 @@ function renderPlay(){
 
   h += '<div style="margin:10px 0">' + boardHTML(st) + '</div>';
   if(app.error) h += '<div class="panel err">' + esc(app.error) + '</div>';
+  else if(app.adjusted){
+    h += '<div class="panel warnp small">That card could not have come from the hands as counted, so ' +
+         esc(app.adjusted) + ' has been credited with one more. Correct any count with the − and + beside it.</div>';
+  } else if(app.guessed){
+    h += '<div class="panel warnp small">Credited to ' + esc(app.guessed) +
+         ', which is a guess. If a card count below is wrong, put it right with the − and + beside it.</div>';
+  }
 
   if(app.draw) return h + drawHTML(st);
 
   h += '<div class="panel"><div class="small">' + promptHTML(st) + '</div>';
-  if(app.pick){
+  if(app.pickSeat){
+    const card = app.pickSeat.card, who = throwers(st, card);
+    h += '<div class="row" style="margin-top:8px">' +
+         cardHTML(card, {trump: suitOf(card) === st.trump}) +
+         '<span class="muted small">who played it?</span>' +
+         who.map(p => '<button class="btn sm" data-thrower="' + p + '">' + esc(seatName(p)) + '</button>').join('') +
+         '<button class="btn sm" data-thrower="-1">Not sure</button>' +
+         '<button class="btn sm" data-act="clearSeat">Cancel</button></div>' +
+         '<div class="note">Worth answering if you can. Card counts decide how big a bout may get and ' +
+         'when a seat goes out, so a wrong one slowly pulls the running order out of step — over a whole ' +
+         'six-handed game, guessing every time usually does. <b>Not sure</b> credits the likeliest seat; ' +
+         'if you use it, keep an eye on the counts and fix any that are wrong.</div>';
+  } else if(app.pick){
     h += '<div class="row" style="margin-top:8px">' + cardHTML(app.pick.card, {trump: suitOf(app.pick.card) === st.trump}) +
          '<span class="muted small">covers, or passes the bout on?</span>' +
          '<button class="btn" data-mv="cover" data-card="' + app.pick.card + '">Cover</button>' +
@@ -1527,7 +1763,8 @@ function renderPlay(){
     }), 'play');
   }
   h += actionsHTML(st) + '</div>';
-  h += adviceHTML(st);
+  h += adviceHTML();
+  h += handPanelHTML(st);
   return h;
 }
 
@@ -1535,7 +1772,7 @@ function render(){
   document.getElementById('app').innerHTML = app.screen === 'setup' ? renderSetup() : renderPlay();
 }
 
-return {render, seatName, playable, pileSize, cardHTML, gridHTML};
+return {render, seatName, playable, pickThrower, throwers, pileSize, cardHTML, gridHTML};
 })();
 </script>
 <script>
@@ -1551,6 +1788,7 @@ return {render, seatName, playable, pileSize, cardHTML, gridHTML};
 
 const STORE = 'durak-solver/v1';
 const render = UI.render;
+const seatNameOf = UI.seatName;
 let adviseToken = 0;
 
 /* ---------- log and rebuild ---------- */
@@ -1561,20 +1799,64 @@ function rebuild(){
     me: app.me, myHand: s.hand, firstAttacker: s.first,
   });
   for(const e of app.log){
-    if(e.t === 'mv') SOLVER.observe(st, e.m);
-    else SOLVER.reveal(st, app.me, e.cards);
+    if(e.t === 'rev'){ SOLVER.reveal(st, app.me, e.cards); continue; }
+    if(e.t === 'close'){ closeWindow(st); continue; }
+    if(e.t === 'count'){ SOLVER.shiftUnknown(st, e.from, e.to); continue; }
+    /* A throw-in credited to a seat the engine was not currently asking: the
+       card was seen, the player was not, so the app picked whoever could have
+       played it. Only ever moves the card between two unknown pools. */
+    if(e.seat !== undefined && e.seat !== st.turn) st.turn = e.seat;
+    SOLVER.observe(st, e.m);
   }
   return st;
 }
+/* Nobody added anything: decline for every seat still entitled to, in one go,
+   rather than walking the user round the table. */
+function closeWindow(st){
+  let guard = st.players + 2;
+  while(!st.finished && (st.phase === 'throw' || st.phase === 'pileOn') && guard-- > 0){
+    SOLVER.observe(st, {t: 'decline'});
+  }
+}
+
+/* You saw a card land that the app's model says could not have been played,
+   because it thinks the defender is holding fewer cards than they are. The
+   table is the authority and the model is the thing that was guessing, so the
+   model gives way: one unnamed card moves to the defender from whichever seat
+   is likeliest to have been over-credited, and the entry goes in. Returns the
+   correction to record, or null when nothing needs correcting.
+
+   Only ever applied to the defender's count, and never to get around the
+   five-card cap — that one is a rule of the game, not a belief about a count. */
+function countFixFor(st, entry){
+  if(entry.t !== 'mv' || !entry.m || entry.m.t !== 'add') return null;
+  if(st.phase !== 'throw' && st.phase !== 'pileOn') return null;
+  if(st.atk.length >= MAX_ATTACK) return null;
+  if(RULES.uncoveredCount(st) + 1 <= st.hcount[st.defender]) return null;
+  const donor = SOLVER.busiestUnknown(st, st.defender);
+  return donor < 0 ? null : {t: 'count', from: donor, to: st.defender};
+}
+
 function commit(entry){
+  const fix = countFixFor(app.info, entry);
+  if(fix){
+    app.log.push(fix);
+    app.adjusted = seatNameOf(fix.to);
+  } else app.adjusted = null;
   app.log.push(entry);
   try {
     app.info = rebuild();
     app.error = null;
   } catch(err){
     app.log.pop();
+    if(fix) app.log.pop();
+    app.adjusted = null;
     app.info = rebuild();
-    app.error = err.message;
+    /* Much the likeliest cause is a hand count that has drifted, because the
+       app had to guess who threw a card in. Point at the fix rather than just
+       refusing. */
+    app.error = err.message + '. If a seat’s card count on screen is wrong, ' +
+      'correct it with the − and + beside it and try again.';
     return render();
   }
   save();
@@ -1590,7 +1872,9 @@ function undo(){
 }
 
 function afterChange(){
-  app.advice = null; app.pick = null; app.progress = 0;
+  app.advice = null; app.pick = null; app.pickSeat = null; app.progress = 0;
+  app.guessed = null;
+  app.provisional = false; app.adviceState = null; app.computing = false;
   adviseToken++;
   const st = app.info;
   const owed = st.finished ? 0 : st.hands[app.me][UNKNOWN];
@@ -1601,12 +1885,26 @@ function afterChange(){
 
 /* ---------- advice ---------- */
 function advise(){
-  const st = app.info;
-  if(!st || st.finished || app.draw || st.turn !== app.me) return;
+  const live = app.info;
+  if(!live || live.finished || app.draw) return;
+
+  /* When it is your turn, advise on the real position. When it is not, advise
+     on the position you would face if nobody else throws anything in — that
+     being the one continuation that can be assumed without inventing a card.
+     Provisional runs get fewer worlds and a shorter leash: they are there to
+     let you think ahead while the table is still moving, and they are thrown
+     away the moment a real move comes in. */
+  const own = live.turn === app.me;
+  const st = own ? live : SOLVER.nextOwnDecision(live);
+  if(!st){ app.provisional = false; app.adviceState = null; app.computing = false; return; }
+
   const token = ++adviseToken;
+  app.provisional = !own;
+  app.adviceState = st;
   app.computing = true; app.progress = 0; app.advice = null;
   render();
-  SOLVER.evaluateAsync(st, {worlds: 400, cancelled: () => token !== adviseToken},
+  SOLVER.evaluateAsync(st, {worlds: own ? 400 : 200, maxMs: own ? 4000 : 1500,
+                            cancelled: () => token !== adviseToken},
     (done, want) => {
       if(token !== adviseToken) return;
       app.progress = done / want;
@@ -1646,6 +1944,19 @@ function tapPlayCard(card){
     app.error = cardName(card) + ' can neither beat the ' + cardName(target) + ' nor pass it on.';
     return render();
   }
+  if(st.phase === 'throw' || st.phase === 'pileOn'){
+    const who = UI.throwers(st, card);
+    if(!who.length){
+      app.error = 'Nobody still in this round could have played the ' + cardName(card) + '.';
+      return render();
+    }
+    /* One candidate needs no asking. More than one does: the count that follows
+       from the answer decides how big a bout may get and when a seat goes out,
+       so a guess here does not stay a small error. */
+    if(who.length === 1) return commit({t: 'mv', m: {t: 'add', card}, seat: who[0]});
+    app.pickSeat = {card};
+    return render();
+  }
   commit({t: 'mv', m: {t: 'add', card}});
 }
 
@@ -1683,6 +1994,7 @@ function restart(){
   app.setup.hand = [];
   app.log = [];
   app.info = null; app.advice = null; app.draw = null; app.pick = null; app.error = null;
+  app.provisional = false; app.adviceState = null;
   save();
   render();
 }
@@ -1737,6 +2049,7 @@ document.addEventListener('click', ev => {
   if(act === 'undo') return undo();
   if(act === 'clearTrump'){ app.setup.trumpCard = -1; save(); return render(); }
   if(act === 'clearPick'){ app.pick = null; return render(); }
+  if(act === 'clearSeat'){ app.pickSeat = null; return render(); }
   if(act === 'clearDraw'){ app.draw.cards = []; return render(); }
   if(act === 'confirmDraw'){
     const cards = app.draw.cards.slice();
@@ -1744,8 +2057,34 @@ document.addEventListener('click', ev => {
     return commit({t: 'rev', cards});
   }
 
+  if(t.dataset.count !== undefined){
+    const seat = +t.dataset.count, d = +t.dataset.d, st = app.info;
+    /* You have said this seat's count is wrong; the app moves one unnamed card
+       between them and whichever other seat is likeliest to be wrong to match. */
+    const other = d > 0 ? SOLVER.busiestUnknown(st, seat) : SOLVER.leanestUnknown(st, seat);
+    if(other < 0){
+      app.error = 'There is no other seat holding an unnamed card to balance that against.';
+      return render();
+    }
+    return commit(d > 0 ? {t: 'count', from: other, to: seat} : {t: 'count', from: seat, to: other});
+  }
+
+  if(t.dataset.thrower !== undefined){
+    const card = app.pickSeat.card;
+    let seat = +t.dataset.thrower;
+    const unsure = seat < 0;
+    if(unsure) seat = UI.pickThrower(app.info, card);        /* take the likeliest */
+    app.pickSeat = null;
+    if(seat < 0){ app.error = 'Nobody could have played that card.'; return render(); }
+    const named = unsure ? seatNameOf(seat) : null;
+    commit({t: 'mv', m: {t: 'add', card}, seat});
+    if(named && !app.error){ app.guessed = named; render(); }
+    return;
+  }
+
   const mv = t.dataset.mv;
   if(mv === 'take') return commit({t: 'mv', m: {t: 'take'}});
+  if(mv === 'close') return commit({t: 'close'});
   if(mv === 'decline') return commit({t: 'mv', m: {t: 'decline'}});
   if(mv === 'cover' || mv === 'pass'){
     app.pick = null;

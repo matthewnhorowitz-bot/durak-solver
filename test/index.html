@@ -609,6 +609,40 @@ function reveal(st, p, cards){
   return st;
 }
 
+/* Move one unnamed card between two seats, which is what correcting a hand
+   count actually is. Crediting a thrown-in card to the wrong player is the one
+   error the app can make on its own — you can see what landed on the table
+   without seeing whose hand it came from, so the app guesses — and this is how
+   you put it right. It never invents or destroys a card: one seat's unknown
+   pool loses a card and another's gains it, so the pack still adds up. */
+function shiftUnknown(st, from, to){
+  if(from === to) return st;
+  if(from === st.me || to === st.me) throw new Error('your own hand is named card by card, so it cannot be counted off');
+  if(st.hands[from][UNKNOWN] <= 0) throw new Error('every card ' + from + ' holds is already named');
+  st.hands[from][UNKNOWN]--; st.hcount[from]--;
+  st.hands[to][UNKNOWN]++;   st.hcount[to]++;
+  return st;
+}
+/* The seat most plausibly holding one card too many, and the one holding one
+   too few — used when you tell the app a count is wrong without saying which
+   other seat is wrong to match. */
+function busiestUnknown(st, exclude){
+  let best = -1;
+  for(let p = 0; p < st.players; p++){
+    if(p === exclude || p === st.me || st.out[p] || st.hands[p][UNKNOWN] <= 0) continue;
+    if(best < 0 || st.hands[p][UNKNOWN] > st.hands[best][UNKNOWN]) best = p;
+  }
+  return best;
+}
+function leanestUnknown(st, exclude){
+  let best = -1;
+  for(let p = 0; p < st.players; p++){
+    if(p === exclude || p === st.me || st.out[p]) continue;
+    if(best < 0 || st.hands[p][UNKNOWN] < st.hands[best][UNKNOWN]) best = p;
+  }
+  return best;
+}
+
 /* Cards nobody at the table has seen: the full deck less every known hand, the
    discard, the table, and the one face-up card under the draw pile. */
 function unseenPool(st){
@@ -948,6 +982,77 @@ function evaluateAsync(st, opts, onProgress, done){
   })();
 }
 
+/* ---------- getting ahead of the table ----------
+ * Waiting for four other people to finish before the app will say anything is
+ * no use in a big game. Where your next decision can be reached by assuming
+ * nobody else throws anything in — much the commonest continuation, and the
+ * only one that can be assumed without inventing an opponent's card — this
+ * returns that position, so the advice can be worked out and shown before the
+ * action gets round to you. It returns null rather than guessing whenever an
+ * opponent would have to attack or defend first, or when you would have drawn
+ * cards you have not yet named: a provisional answer is worth having, an
+ * invented one is not.
+ */
+function nextOwnDecision(st){
+  if(st.finished || st.turn === st.me) return null;
+  const s = RULES.cloneState(st);
+  let guard = st.players * 3 + 6;
+  while(!s.finished && s.turn !== s.me){
+    if(guard-- <= 0) return null;
+    if(s.phase !== 'throw' && s.phase !== 'pileOn') return null;
+    RULES.applyMove(s, {t: 'decline'});
+  }
+  if(s.finished || s.turn !== s.me) return null;
+  if(s.hands[s.me][UNKNOWN] > 0) return null;
+  return balanced(s) ? s : null;
+}
+
+/* ---------- what your hand is worth, right now ----------
+ * No sampling and no search: this is the counting a good player does in their
+ * head and loses track of by the fourth bout. It needs nothing from the other
+ * players, so it stands whether or not the log has caught up with the table.
+ */
+function handIntel(st){
+  const me = st.me, pool = unseenPool(st);
+  /* Every copy that is not in your hand, not discarded and not on the table —
+     so: somewhere in an opponent's hand, or still in the pile. The unseen pool
+     is the bulk of it, but two kinds of card have to be added back: the ones an
+     opponent is known to hold, and the face-up trump under the pile. That last
+     one is not unseen — you are looking at it — but it is still to come, and a
+     player counting threats counts it. */
+  const live = new Int16Array(NCARDS);
+  for(let c = 0; c < NCARDS; c++){
+    live[c] = pool[c];
+    for(let p = 0; p < st.players; p++) if(p !== me) live[c] += st.hands[p][c];
+  }
+  for(const c of st.deck) if(c !== UNKNOWN) live[c]++;
+  const cards = [];
+  for(let c = 0; c < NCARDS; c++){
+    let beaters = 0;
+    for(let d = 0; d < NCARDS; d++) if(live[d] > 0 && RULES.beats(d, c, st.trump)) beaters += live[d];
+    for(let k = 0; k < st.hands[me][c]; k++) cards.push({card: c, beaters});
+  }
+  const isTrump = c => (c & 3) === st.trump ? 1 : 0;
+  cards.sort((a, b) => isTrump(a.card) - isTrump(b.card) ||
+                       suitOf(a.card) - suitOf(b.card) || rankOf(a.card) - rankOf(b.card));
+
+  let trumpsOut = 0, myTrumps = 0;
+  for(let c = 0; c < NCARDS; c++){
+    if(suitOf(c) !== st.trump) continue;
+    trumpsOut += live[c];
+    myTrumps += st.hands[me][c];
+  }
+  /* A rank with every copy accounted for can never be thrown in again — which
+     is exactly what caps how big a bout against you can get. */
+  const deadRanks = [];
+  for(let r = 0; r < NRANKS; r++){
+    let n = 0;
+    for(let q = 0; q < NSUITS; q++) n += live[r * 4 + q];
+    if(!n) deadRanks.push(r);
+  }
+  return {cards, trumpsOut, myTrumps, deadRanks, live};
+}
+
 /* ---------- labels ---------- */
 function moveLabel(mv, st){
   if(mv.t === 'take') return 'Take the table';
@@ -959,10 +1064,12 @@ function moveLabel(mv, st){
 }
 
 return {
-  newInfo, reveal, unseenPool, poolSize, balanced, observe, canCoverAll, evidenceCost,
+  newInfo, reveal, shiftUnknown, busiestUnknown, leanestUnknown,
+  unseenPool, poolSize, balanced, observe, canCoverAll, evidenceCost,
   makePool, dealWorld, sampleWorld, utility, newRun, runWorlds, runResult,
   pimc, exact, exactSearch,
   endgameReady, stateKey, evaluate, evaluateAsync, moveLabel, RANK_WEIGHT,
+  nextOwnDecision, handIntel,
   W_TAKE, W_NOTHROW,
 };
 })();

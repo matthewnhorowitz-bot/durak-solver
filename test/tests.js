@@ -706,6 +706,108 @@ test('the recommendation is stable enough to trust twice in a row', function(){
   });
 });
 
+/* ---------- deciding before the table gets round to you ---------- */
+test('the look-ahead reaches your next decision without inventing anyone else’s card', function(){
+  var reached = 0, refused = 0, checked = 0;
+  for(var i = 0; i < CONFIGS.length; i++){
+    trackedGame(CONFIGS[i][0], CONFIGS[i][1], 77000 + i, 0, null, {
+      randomness: 0,
+      onStep: function(info, truth){
+        if(info.finished || info.turn === 0) return;
+        var ahead = SOLVER.nextOwnDecision(info);
+        if(!ahead){ refused++; return; }
+        reached++;
+        /* Whatever it hands back has to be a position the solver can actually
+           be asked about: my turn, my hand fully named, the books balancing. */
+        eq(ahead.turn, 0, 'look-ahead stopped on the wrong seat');
+        eq(ahead.hands[0][UNKNOWN], 0, 'look-ahead left me holding cards I have not named');
+        assert(SOLVER.balanced(ahead), 'look-ahead position does not balance');
+        assert(!ahead.finished, 'look-ahead ran past the end of the game');
+        /* Your own hand is the one thing it must never touch — it is looking
+           ahead, not playing for you. The discard may well grow: declining out
+           a fully covered bout ends it, and seeing past that boundary is the
+           point, not a bug. That only survives when nobody would draw, which
+           the unknown-count check above already enforces. */
+        for(var c = 0; c < NCARDS; c++){
+          eq(ahead.hands[0][c], info.hands[0][c], 'look-ahead changed my hand');
+        }
+        eq(ahead.hcount[0], info.hcount[0], 'look-ahead changed my hand size');
+        assert(RULES.legalMoves(ahead).length > 0, 'no move at the look-ahead position');
+        if(checked++ < 40) SOLVER.evaluate(ahead, {worlds: 6});   /* it must be answerable */
+      },
+    });
+  }
+  assert(reached > 100, 'only reached ' + reached + ' look-ahead positions');
+  line('       (' + reached + ' decisions reachable in advance, ' + refused +
+       ' where an opponent would have had to act first)', 'note');
+});
+
+test('looking ahead agrees with what actually happens when nobody does throw in', function(){
+  /* The provisional answer is only worth showing if it is the real answer in
+     the case it assumes. Walk games, look ahead, then walk the declines for
+     real and check the two positions are the same one. */
+  var matched = 0;
+  for(var i = 0; i < CONFIGS.length; i++){
+    trackedGame(CONFIGS[i][0], CONFIGS[i][1], 78000 + i, 0, null, {
+      randomness: 0,
+      onStep: function(info, truth){
+        if(info.finished || info.turn === 0) return;
+        var ahead = SOLVER.nextOwnDecision(info);
+        if(!ahead) return;
+        var walked = RULES.cloneState(info), guard = 40;
+        while(!walked.finished && walked.turn !== 0 && guard-- > 0){
+          if(walked.phase !== 'throw' && walked.phase !== 'pileOn') return;
+          RULES.applyMove(walked, {t: 'decline'});
+        }
+        eq(SOLVER.stateKey(ahead), SOLVER.stateKey(walked), 'look-ahead landed somewhere else');
+        matched++;
+      },
+    });
+  }
+  assert(matched > 50, 'only compared ' + matched + ' positions');
+});
+
+test('the hand read counts every threat, and no card twice', function(){
+  for(var i = 0; i < CONFIGS.length; i++){
+    var players = CONFIGS[i][0], copies = CONFIGS[i][1];
+    trackedGame(players, copies, 79000 + i, 0, null, {
+      randomness: 0,
+      onStep: function(info, truth){
+        if(info.finished || info.hands[0][UNKNOWN] > 0) return;
+        var it = SOLVER.handIntel(info);
+        eq(it.cards.length, info.hcount[0], 'the hand read lost a card');
+        /* Ground truth: count the beaters in the real hands and the real deck. */
+        for(var k = 0; k < it.cards.length; k++){
+          var c = it.cards[k].card, want = 0, d, p;
+          for(d = 0; d < NCARDS; d++){
+            if(!RULES.beats(d, c, info.trump)) continue;
+            for(p = 1; p < players; p++) want += truth.hands[p][d];
+            for(var q = 0; q < truth.deck.length; q++) if(truth.deck[q] === d) want++;
+          }
+          eq(it.cards[k].beaters, want, 'threat count wrong for ' + cardName(c));
+        }
+        /* And the trump tally has to agree with the same ground truth. */
+        var trumpsOut = 0;
+        for(var p2 = 1; p2 < players; p2++) for(var d2 = 0; d2 < NCARDS; d2++){
+          if(suitOf(d2) === info.trump) trumpsOut += truth.hands[p2][d2];
+        }
+        for(var q2 = 0; q2 < truth.deck.length; q2++) if(suitOf(truth.deck[q2]) === info.trump) trumpsOut++;
+        eq(it.trumpsOut, trumpsOut, 'trumps-outstanding wrong');
+        /* A rank called spent must really be gone from every hand and the deck. */
+        for(var r = 0; r < it.deadRanks.length; r++){
+          for(var p3 = 1; p3 < players; p3++) for(var sx = 0; sx < NSUITS; sx++){
+            eq(truth.hands[p3][it.deadRanks[r] * 4 + sx], 0,
+               RANK_NAMES[it.deadRanks[r]] + ' called spent but seat ' + p3 + ' holds one');
+          }
+          for(var q3 = 0; q3 < truth.deck.length; q3++){
+            assert(rankOf(truth.deck[q3]) !== it.deadRanks[r], 'a spent rank is still in the pile');
+          }
+        }
+      },
+    });
+  }
+});
+
 runQueue(function(){
   line('');
   line(passed + ' passed, ' + failed + ' failed', failed ? 'fail' : 'ok');

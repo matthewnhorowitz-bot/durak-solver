@@ -11,6 +11,7 @@
 
 const STORE = 'durak-solver/v1';
 const render = UI.render;
+const seatNameOf = UI.seatName;
 let adviseToken = 0;
 
 /* ---------- log and rebuild ---------- */
@@ -21,20 +22,64 @@ function rebuild(){
     me: app.me, myHand: s.hand, firstAttacker: s.first,
   });
   for(const e of app.log){
-    if(e.t === 'mv') SOLVER.observe(st, e.m);
-    else SOLVER.reveal(st, app.me, e.cards);
+    if(e.t === 'rev'){ SOLVER.reveal(st, app.me, e.cards); continue; }
+    if(e.t === 'close'){ closeWindow(st); continue; }
+    if(e.t === 'count'){ SOLVER.shiftUnknown(st, e.from, e.to); continue; }
+    /* A throw-in credited to a seat the engine was not currently asking: the
+       card was seen, the player was not, so the app picked whoever could have
+       played it. Only ever moves the card between two unknown pools. */
+    if(e.seat !== undefined && e.seat !== st.turn) st.turn = e.seat;
+    SOLVER.observe(st, e.m);
   }
   return st;
 }
+/* Nobody added anything: decline for every seat still entitled to, in one go,
+   rather than walking the user round the table. */
+function closeWindow(st){
+  let guard = st.players + 2;
+  while(!st.finished && (st.phase === 'throw' || st.phase === 'pileOn') && guard-- > 0){
+    SOLVER.observe(st, {t: 'decline'});
+  }
+}
+
+/* You saw a card land that the app's model says could not have been played,
+   because it thinks the defender is holding fewer cards than they are. The
+   table is the authority and the model is the thing that was guessing, so the
+   model gives way: one unnamed card moves to the defender from whichever seat
+   is likeliest to have been over-credited, and the entry goes in. Returns the
+   correction to record, or null when nothing needs correcting.
+
+   Only ever applied to the defender's count, and never to get around the
+   five-card cap — that one is a rule of the game, not a belief about a count. */
+function countFixFor(st, entry){
+  if(entry.t !== 'mv' || !entry.m || entry.m.t !== 'add') return null;
+  if(st.phase !== 'throw' && st.phase !== 'pileOn') return null;
+  if(st.atk.length >= MAX_ATTACK) return null;
+  if(RULES.uncoveredCount(st) + 1 <= st.hcount[st.defender]) return null;
+  const donor = SOLVER.busiestUnknown(st, st.defender);
+  return donor < 0 ? null : {t: 'count', from: donor, to: st.defender};
+}
+
 function commit(entry){
+  const fix = countFixFor(app.info, entry);
+  if(fix){
+    app.log.push(fix);
+    app.adjusted = seatNameOf(fix.to);
+  } else app.adjusted = null;
   app.log.push(entry);
   try {
     app.info = rebuild();
     app.error = null;
   } catch(err){
     app.log.pop();
+    if(fix) app.log.pop();
+    app.adjusted = null;
     app.info = rebuild();
-    app.error = err.message;
+    /* Much the likeliest cause is a hand count that has drifted, because the
+       app had to guess who threw a card in. Point at the fix rather than just
+       refusing. */
+    app.error = err.message + '. If a seat’s card count on screen is wrong, ' +
+      'correct it with the − and + beside it and try again.';
     return render();
   }
   save();
@@ -50,7 +95,9 @@ function undo(){
 }
 
 function afterChange(){
-  app.advice = null; app.pick = null; app.progress = 0;
+  app.advice = null; app.pick = null; app.pickSeat = null; app.progress = 0;
+  app.guessed = null;
+  app.provisional = false; app.adviceState = null; app.computing = false;
   adviseToken++;
   const st = app.info;
   const owed = st.finished ? 0 : st.hands[app.me][UNKNOWN];
@@ -61,12 +108,26 @@ function afterChange(){
 
 /* ---------- advice ---------- */
 function advise(){
-  const st = app.info;
-  if(!st || st.finished || app.draw || st.turn !== app.me) return;
+  const live = app.info;
+  if(!live || live.finished || app.draw) return;
+
+  /* When it is your turn, advise on the real position. When it is not, advise
+     on the position you would face if nobody else throws anything in — that
+     being the one continuation that can be assumed without inventing a card.
+     Provisional runs get fewer worlds and a shorter leash: they are there to
+     let you think ahead while the table is still moving, and they are thrown
+     away the moment a real move comes in. */
+  const own = live.turn === app.me;
+  const st = own ? live : SOLVER.nextOwnDecision(live);
+  if(!st){ app.provisional = false; app.adviceState = null; app.computing = false; return; }
+
   const token = ++adviseToken;
+  app.provisional = !own;
+  app.adviceState = st;
   app.computing = true; app.progress = 0; app.advice = null;
   render();
-  SOLVER.evaluateAsync(st, {worlds: 400, cancelled: () => token !== adviseToken},
+  SOLVER.evaluateAsync(st, {worlds: own ? 400 : 200, maxMs: own ? 4000 : 1500,
+                            cancelled: () => token !== adviseToken},
     (done, want) => {
       if(token !== adviseToken) return;
       app.progress = done / want;
@@ -106,6 +167,19 @@ function tapPlayCard(card){
     app.error = cardName(card) + ' can neither beat the ' + cardName(target) + ' nor pass it on.';
     return render();
   }
+  if(st.phase === 'throw' || st.phase === 'pileOn'){
+    const who = UI.throwers(st, card);
+    if(!who.length){
+      app.error = 'Nobody still in this round could have played the ' + cardName(card) + '.';
+      return render();
+    }
+    /* One candidate needs no asking. More than one does: the count that follows
+       from the answer decides how big a bout may get and when a seat goes out,
+       so a guess here does not stay a small error. */
+    if(who.length === 1) return commit({t: 'mv', m: {t: 'add', card}, seat: who[0]});
+    app.pickSeat = {card};
+    return render();
+  }
   commit({t: 'mv', m: {t: 'add', card}});
 }
 
@@ -143,6 +217,7 @@ function restart(){
   app.setup.hand = [];
   app.log = [];
   app.info = null; app.advice = null; app.draw = null; app.pick = null; app.error = null;
+  app.provisional = false; app.adviceState = null;
   save();
   render();
 }
@@ -197,6 +272,7 @@ document.addEventListener('click', ev => {
   if(act === 'undo') return undo();
   if(act === 'clearTrump'){ app.setup.trumpCard = -1; save(); return render(); }
   if(act === 'clearPick'){ app.pick = null; return render(); }
+  if(act === 'clearSeat'){ app.pickSeat = null; return render(); }
   if(act === 'clearDraw'){ app.draw.cards = []; return render(); }
   if(act === 'confirmDraw'){
     const cards = app.draw.cards.slice();
@@ -204,8 +280,34 @@ document.addEventListener('click', ev => {
     return commit({t: 'rev', cards});
   }
 
+  if(t.dataset.count !== undefined){
+    const seat = +t.dataset.count, d = +t.dataset.d, st = app.info;
+    /* You have said this seat's count is wrong; the app moves one unnamed card
+       between them and whichever other seat is likeliest to be wrong to match. */
+    const other = d > 0 ? SOLVER.busiestUnknown(st, seat) : SOLVER.leanestUnknown(st, seat);
+    if(other < 0){
+      app.error = 'There is no other seat holding an unnamed card to balance that against.';
+      return render();
+    }
+    return commit(d > 0 ? {t: 'count', from: other, to: seat} : {t: 'count', from: seat, to: other});
+  }
+
+  if(t.dataset.thrower !== undefined){
+    const card = app.pickSeat.card;
+    let seat = +t.dataset.thrower;
+    const unsure = seat < 0;
+    if(unsure) seat = UI.pickThrower(app.info, card);        /* take the likeliest */
+    app.pickSeat = null;
+    if(seat < 0){ app.error = 'Nobody could have played that card.'; return render(); }
+    const named = unsure ? seatNameOf(seat) : null;
+    commit({t: 'mv', m: {t: 'add', card}, seat});
+    if(named && !app.error){ app.guessed = named; render(); }
+    return;
+  }
+
   const mv = t.dataset.mv;
   if(mv === 'take') return commit({t: 'mv', m: {t: 'take'}});
+  if(mv === 'close') return commit({t: 'close'});
   if(mv === 'decline') return commit({t: 'mv', m: {t: 'decline'}});
   if(mv === 'cover' || mv === 'pass'){
     app.pick = null;
