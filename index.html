@@ -26,8 +26,16 @@
     --shadow:0 1px 2px rgba(20,30,25,.10), 0 4px 14px rgba(20,30,25,.07);
     --radius:12px;
   }
+  /* Three theme states, not two. A viewer who picks a theme gets it stamped on
+     the root element; a viewer on "system" — most of them — gets nothing
+     stamped, and only the media query tells light from dark. So the dark
+     palette is declared twice, once behind each route, and the two have to stay
+     in step. Everything downstream reads tokens and nothing else, because a
+     colour whose only definition sits inside one of these blocks would go
+     missing in the unstamped state and paint one theme's ink on the other
+     theme's ground. */
   @media (prefers-color-scheme: dark){
-    :root{
+    :root:not([data-theme="light"]){
       --bg:#101613; --surface:#1a221e; --surface2:#232d28; --sunken:#141b18;
       --line:#2e3a34; --line2:#41504a;
       --ink:#e8ede9; --ink2:#a3b0a9; --ink3:#71807a;
@@ -38,6 +46,17 @@
       --warn:#e0a068; --warnSoft:#33241a;
       --shadow:0 1px 2px rgba(0,0,0,.4), 0 4px 16px rgba(0,0,0,.3);
     }
+  }
+  :root[data-theme="dark"]{
+      --bg:#101613; --surface:#1a221e; --surface2:#232d28; --sunken:#141b18;
+      --line:#2e3a34; --line2:#41504a;
+      --ink:#e8ede9; --ink2:#a3b0a9; --ink3:#71807a;
+      --felt:#2a7a5a; --felt2:#35946e; --onFelt:#f4f7f2;
+      --red:#f0757f; --redSoft:#3a1d20;
+      --gold:#e0b45c; --goldSoft:#3a2f18;
+      --good:#4fc38c; --goodSoft:#16332a;
+      --warn:#e0a068; --warnSoft:#33241a;
+      --shadow:0 1px 2px rgba(0,0,0,.4), 0 4px 16px rgba(0,0,0,.3);
   }
 
   *{box-sizing:border-box}
